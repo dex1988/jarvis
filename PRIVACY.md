@@ -118,3 +118,13 @@ Changes to this notice are made in this file on GitHub, so its history shows wha
 ## Questions
 
 [Open an issue](https://github.com/EricTechPro/jarvis/issues).
+
+## Android app (initial release)
+
+The independent Android app stores the Gemini API key as AES/GCM ciphertext in Android DataStore. The AES key is generated and held by Android Keystore and is not included in the APK, source repository, or diagnostic view. JARVIS sends the user's text, recent conversation turns, and system instructions to Google's Gemini API over HTTPS when a request is made. Google's API terms and the selected API key/project's free-tier data handling and quota apply; consult [Google's Gemini API terms](https://ai.google.dev/gemini-api/terms) before sending sensitive information.
+
+Speech input uses Android `SpeechRecognizer`, whose recognition service and network/data handling are selected by the device and its configured provider. Spoken Gemini responses are passed to Android TextToSpeech. Microphone permission is requested only when the user taps the microphone. An active voice capture has a foreground notification with a stop control. No wake-word monitoring is enabled.
+
+Conversation history is not persisted by default. When the user enables **Save conversation history**, the most recent turns are stored locally in the app's private DataStore and are sent with subsequent Gemini requests. The user can disable history or delete the current conversation in Settings. Diagnostic details do not include API keys or conversation text; diagnostic export is not implemented in the initial release.
+
+The Android app declares no Android Auto projection category and collects no vehicle data. Android Auto and Samsung/Bluetooth routing remain controlled by Android and the vehicle.

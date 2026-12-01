@@ -24,6 +24,12 @@
 
 ## Install
 
+### Android (standalone phone app)
+
+This repository also contains an independent Android app in [`app/`](app/). Its GitHub Actions workflow builds an installable debug APK as the **JARVIS-Android-APK** artifact. Download and sideload it using [INSTALLATION.md](INSTALLATION.md). Android Auto projection is not declared: a general-purpose assistant is not a supported projection category. See [ANDROID_AUTO.md](ANDROID_AUTO.md) for the platform research and limits.
+
+The Android build uses Kotlin, Compose, Gemini text generation and Android speech services. Gemini Live, default-assistant integration, phone action tools, and steering-wheel controls are not yet implemented. The debug certificate is not persistent between separate CI builds, so updating an already installed debug APK may require uninstalling it first. See [INSTALLATION.md](INSTALLATION.md#updating) for persistent release signing guidance.
+
 macOS and Linux:
 
 ```bash

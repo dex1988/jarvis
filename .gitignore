@@ -29,3 +29,11 @@ node_modules/
 dist/
 target/
 showcase/tauri/sidecar/coverage/
+
+# Android / Gradle
+.gradle/
+local.properties
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
