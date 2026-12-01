@@ -2,7 +2,7 @@ name: Build JARVIS Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/android-native-assistant]
   pull_request:
   workflow_dispatch:
 
