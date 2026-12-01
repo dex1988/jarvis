@@ -46,6 +46,18 @@ jobs:
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
 
+      - name: Verify debug APK identity
+        env:
+          APK_PATH: app/build/outputs/apk/debug/app-debug.apk
+        run: |
+          APK_ANALYZER="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          PACKAGE_NAME=$("$APK_ANALYZER" manifest application-id "$APK_PATH")
+          VERSION_NAME=$("$APK_ANALYZER" manifest version-name "$APK_PATH")
+          echo "APK package: $PACKAGE_NAME"
+          echo "APK version: $VERSION_NAME"
+          test "$PACKAGE_NAME" = "com.jarvis.auto" || { echo "::error::Unexpected APK package: $PACKAGE_NAME"; exit 1; }
+          test "$VERSION_NAME" = "0.2.0" || { echo "::error::Expected APK version 0.2.0, got $VERSION_NAME"; exit 1; }
+
       - name: Upload installable debug APK
         uses: actions/upload-artifact@v4
         with:
