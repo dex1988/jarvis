@@ -18,7 +18,7 @@
 
 <p>🎤 DevFest Vancouver 2026 talk: <a href="slides/Gemini%20Live%20Agents.pdf"><strong>Gemini Live Agents slides (PDF)</strong></a> · <a href="slides/">deck folder</a></p>
 
-<p><a href="#install">Install</a> · <a href="#how-it-works">How it works</a> · <a href="#second-brain">Second brain</a> · <a href="#models">Models</a> · <a href="#safety">Safety</a></p>
+<p><a href="#install">Install</a> · <a href="https://github.com/dex1988/jarvis/raw/refs/heads/main/JARVIS.apk?download=1"><strong>⬇ Download Android APK</strong></a> · <a href="#how-it-works">How it works</a> · <a href="#second-brain">Second brain</a> · <a href="#models">Models</a> · <a href="#safety">Safety</a></p>
 
 </div>
 
@@ -27,8 +27,6 @@
 ### Android (standalone phone app)
 
 This repository also contains an independent Android app in [`app/`](app/). Its GitHub Actions workflow builds an installable debug APK as the **JARVIS-Android-APK** artifact. Download and sideload it using [INSTALLATION.md](INSTALLATION.md). Android Auto projection is not declared: a general-purpose assistant is not a supported projection category. See [ANDROID_AUTO.md](ANDROID_AUTO.md) for the platform research and limits.
-
-<a href="https://github.com/dex1988/jarvis/raw/refs/heads/main/JARVIS.apk?download=1"><strong>⬇ Download JARVIS.apk (13 MB)</strong></a>
 
 The Android build uses Kotlin, Compose, Gemini text generation and Android speech services. Gemini Live, default-assistant integration, phone action tools, and steering-wheel controls are not yet implemented. The debug certificate is not persistent between separate CI builds, so updating an already installed debug APK may require uninstalling it first. See [INSTALLATION.md](INSTALLATION.md#updating) for persistent release signing guidance.
 
