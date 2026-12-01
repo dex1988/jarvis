@@ -16,11 +16,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 data class ChatTurn(val role: String, val text: String)
+
+data class GeminiGeneration(val text: String, val model: String, val fallbackAttempts: Int)
 
 class GeminiApi(
     private val http: OkHttpClient = OkHttpClient.Builder()
@@ -46,7 +51,9 @@ class GeminiApi(
                     .build(),
                 apiKey,
             )
-            if (response.code !in 200..299) throw apiException(response.code, response.body, apiKey)
+            if (response.code !in 200..299) {
+                throw apiException(response.code, response.body, apiKey, response.retryAfterMillis)
+            }
 
             val body = JSONObject(response.body)
             val models = body.optJSONArray("models") ?: JSONArray()
@@ -78,6 +85,86 @@ class GeminiApi(
         return retryNetworkErrors(onRetry) {
             executeStreaming(request, apiKey, onText, onHttpStatus)
         }
+    }
+
+    suspend fun generateWithFallback(
+        apiKey: String,
+        preferredModel: String,
+        initialModel: String,
+        settings: AssistantSettings,
+        history: List<ChatTurn>,
+        userText: String,
+        automaticFallback: Boolean,
+        onText: (String) -> Unit = {},
+        onRetry: () -> Unit = {},
+        onHttpStatus: (Int) -> Unit = {},
+        onModelRequest: (String) -> Unit = {},
+        onFallbackStarted: () -> Unit = {},
+        onFallbackAttempt: (String, Int) -> Unit = { _, _ -> },
+    ): GeminiGeneration {
+        var initialFailure: Exception? = null
+        onModelRequest(initialModel)
+        try {
+            val text = generateStreaming(
+                apiKey, initialModel, settings, history, userText, onText, onRetry, onHttpStatus,
+            )
+            return GeminiGeneration(text, initialModel, 0)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (!automaticFallback || !shouldFailOver(error)) throw error
+            initialFailure = error
+        }
+
+        onFallbackStarted()
+        val candidates = try {
+            listModels(apiKey)
+                .filter(::isCompatibleGeminiFlashModel)
+                .filter { it != preferredModel && it != initialModel }
+                .take(MAX_FALLBACK_MODELS)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            throw GeminiException(
+                "The primary model is unavailable, and JARVIS could not discover backup models. ${error.message.orEmpty()}",
+                error,
+                (error as? GeminiException)?.statusCode,
+                (error as? GeminiException)?.sanitizedResponse,
+            )
+        }
+        if (candidates.isEmpty()) {
+            throw GeminiException(
+                "The primary model is unavailable, and no compatible Gemini Flash backup is currently available.",
+                initialFailure,
+                (initialFailure as? GeminiException)?.statusCode,
+                (initialFailure as? GeminiException)?.sanitizedResponse,
+            )
+        }
+
+        var attempts = 0
+        var lastFailure: Exception = requireNotNull(initialFailure)
+        for (candidate in candidates) {
+            attempts++
+            onFallbackAttempt(candidate, attempts)
+            onModelRequest(candidate)
+            try {
+                val text = generateStreaming(
+                    apiKey, candidate, settings, history, userText, onText, onRetry, onHttpStatus,
+                )
+                return GeminiGeneration(text, candidate, attempts)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastFailure = error
+                if (!shouldTryNextFallback(error)) throw error
+            }
+        }
+        throw GeminiException(
+            "The primary and discovered backup models are temporarily unavailable. Please try again shortly.",
+            lastFailure,
+            (lastFailure as? GeminiException)?.statusCode,
+            (lastFailure as? GeminiException)?.sanitizedResponse,
+        )
     }
 
     fun endpointForModel(model: String, streaming: Boolean = true): String {
@@ -144,7 +231,9 @@ class GeminiApi(
 
             override fun onResponse(call: Call, response: Response) {
                 try {
-                    val result = response.use { HttpResult(it.code, it.body?.string().orEmpty()) }
+                    val result = response.use {
+                        HttpResult(it.code, it.body?.string().orEmpty(), it.retryAfterMillis())
+                    }
                     if (continuation.isActive) continuation.resume(result)
                 } catch (error: IOException) {
                     if (continuation.isActive) continuation.resumeWithException(error)
@@ -171,7 +260,12 @@ class GeminiApi(
                     val text = response.use { result ->
                         onHttpStatus(result.code)
                         if (result.code !in 200..299) {
-                            throw apiException(result.code, result.body?.string().orEmpty(), apiKey)
+                            throw apiException(
+                                result.code,
+                                result.body?.string().orEmpty(),
+                                apiKey,
+                                result.retryAfterMillis(),
+                            )
                         }
                         val output = StringBuilder()
                         val source = result.body?.source()
@@ -207,19 +301,26 @@ class GeminiApi(
                 throw error
             } catch (error: GeminiException) {
                 if (error.statusCode !in RETRIABLE_HTTP_STATUS_CODES || attempt >= MAX_NETWORK_RETRIES) throw error
+                val retryAfter = error.retryAfterMillis
+                if (retryAfter != null && retryAfter > MAX_RETRY_DELAY_MILLIS) throw error
                 onRetry()
-                delay(RETRY_BASE_DELAY_MILLIS * (1L shl attempt))
+                delay(retryDelay(attempt, retryAfter))
                 attempt++
             } catch (error: IOException) {
                 if (attempt >= MAX_NETWORK_RETRIES) throw error
                 onRetry()
-                delay(RETRY_BASE_DELAY_MILLIS * (1L shl attempt))
+                delay(retryDelay(attempt))
                 attempt++
             }
         }
     }
 
-    private fun apiException(status: Int, body: String, apiKey: String): GeminiException {
+    private fun apiException(
+        status: Int,
+        body: String,
+        apiKey: String,
+        retryAfterMillis: Long? = null,
+    ): GeminiException {
         val detail = runCatching {
             JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
         }.getOrDefault("")
@@ -237,7 +338,39 @@ class GeminiApi(
             message = if (safeDetail.isBlank()) message else "$message $safeDetail",
             statusCode = status,
             sanitizedResponse = safeDetail,
+            retryAfterMillis = retryAfterMillis,
         )
+    }
+
+    private fun Response.retryAfterMillis(): Long? {
+        val header = header("Retry-After") ?: return null
+        header.toLongOrNull()?.let { seconds ->
+            return seconds.coerceAtLeast(0L) * 1_000L
+        }
+        return runCatching {
+            (ZonedDateTime.parse(header, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() -
+                System.currentTimeMillis()).coerceAtLeast(0L)
+        }.getOrNull()
+    }
+
+    private fun retryDelay(attempt: Int, retryAfterMillis: Long? = null): Long {
+        if (retryAfterMillis != null) return retryAfterMillis
+        val ceiling = (RETRY_BASE_DELAY_MILLIS * (1L shl attempt))
+            .coerceAtMost(MAX_RETRY_DELAY_MILLIS)
+        return Random.nextLong(ceiling / 2, ceiling + 1)
+    }
+
+    private fun shouldFailOver(error: Exception): Boolean = when (error) {
+        is GeminiException -> error.statusCode in TEMPORARY_SERVICE_STATUS_CODES
+        is IOException -> true
+        else -> false
+    }
+
+    private fun shouldTryNextFallback(error: Exception): Boolean = when (error) {
+        is GeminiException -> error.statusCode in FALLBACK_MODEL_REJECTION_STATUS_CODES ||
+            error.statusCode in TEMPORARY_SERVICE_STATUS_CODES
+        is IOException -> true
+        else -> false
     }
 
     private fun sanitize(value: String, apiKey: String): String = value
@@ -252,7 +385,7 @@ class GeminiApi(
         return id
     }
 
-    private data class HttpResult(val code: Int, val body: String)
+    private data class HttpResult(val code: Int, val body: String, val retryAfterMillis: Long?)
 
     companion object {
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -261,13 +394,19 @@ class GeminiApi(
         const val READ_TIMEOUT_SECONDS = 120L
         const val MAX_NETWORK_RETRIES = 2
         private const val RETRY_BASE_DELAY_MILLIS = 500L
+        private const val MAX_RETRY_DELAY_MILLIS = 30_000L
+        private const val MAX_FALLBACK_MODELS = 3
         private const val MAX_ERROR_LENGTH = 1000
-        private val RETRIABLE_HTTP_STATUS_CODES = setOf(500, 502, 503, 504)
+        private val RETRIABLE_HTTP_STATUS_CODES = setOf(429, 500, 502, 503, 504)
+        private val TEMPORARY_SERVICE_STATUS_CODES = setOf(500, 502, 503, 504)
+        private val FALLBACK_MODEL_REJECTION_STATUS_CODES = setOf(400, 404)
         private val MODEL_ID_PATTERN = Regex("[A-Za-z0-9._-]+")
         private val INCOMPATIBLE_MODEL_MARKERS = listOf(
             "antigravity",
             "computer-use",
+            "computer",
             "deep-research",
+            "research",
             "embedding",
             "image",
             "live",
@@ -276,6 +415,10 @@ class GeminiApi(
             "transcribe",
             "tts",
             "veo",
+            "audio",
+            "experimental",
+            "preview",
+            "-exp",
         )
 
         fun isCompatibleChatModel(name: String): Boolean {
@@ -283,6 +426,9 @@ class GeminiApi(
             return id.startsWith("gemini-") &&
                 INCOMPATIBLE_MODEL_MARKERS.none(id::contains)
         }
+
+        fun isCompatibleGeminiFlashModel(name: String): Boolean =
+            isCompatibleChatModel(name) && "flash" in name.lowercase()
 
         fun preferredModel(models: List<String>): String? {
             val compatible = models.filter(::isCompatibleChatModel)
@@ -309,4 +455,5 @@ class GeminiException(
     cause: Throwable? = null,
     val statusCode: Int? = null,
     val sanitizedResponse: String? = null,
+    val retryAfterMillis: Long? = null,
 ) : IOException(message, cause)

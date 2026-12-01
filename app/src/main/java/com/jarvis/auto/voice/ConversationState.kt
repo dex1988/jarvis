@@ -28,5 +28,7 @@ fun ConversationState.transitionTo(next: ConversationState): Boolean = when (thi
         ConversationState.LISTENING, ConversationState.READY, ConversationState.ERROR,
     )
     ConversationState.RECONNECTING -> next in setOf(ConversationState.READY, ConversationState.ERROR)
-    ConversationState.ERROR -> next in setOf(ConversationState.READY, ConversationState.DISCONNECTED)
+    ConversationState.ERROR -> next in setOf(
+        ConversationState.READY, ConversationState.LISTENING, ConversationState.DISCONNECTED,
+    )
 }

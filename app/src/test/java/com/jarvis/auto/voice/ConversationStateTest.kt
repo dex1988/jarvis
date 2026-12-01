@@ -8,6 +8,7 @@ class ConversationStateTest {
     @Test
     fun acceptsNormalVoiceTurnAndRejectsImpossibleTransition() {
         assertTrue(ConversationState.READY.transitionTo(ConversationState.LISTENING))
+        assertTrue(ConversationState.ERROR.transitionTo(ConversationState.LISTENING))
         assertTrue(ConversationState.LISTENING.transitionTo(ConversationState.PROCESSING))
         assertTrue(ConversationState.PROCESSING.transitionTo(ConversationState.SPEAKING))
         assertTrue(ConversationState.SPEAKING.transitionTo(ConversationState.READY))

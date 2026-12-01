@@ -34,6 +34,7 @@ class SettingsRepository(private val context: Context) {
             customInstructions = prefs[INSTRUCTIONS] ?: AssistantSettings.DEFAULT_INSTRUCTIONS,
             preset = prefs[PRESET] ?: "JARVIS",
             saveHistory = prefs[SAVE_HISTORY] ?: false,
+            automaticModelFallback = prefs[AUTOMATIC_MODEL_FALLBACK] ?: true,
             addressAsSir = prefs[ADDRESS_AS_SIR] ?: false,
             carMode = prefs[CAR_MODE] ?: false,
         )
@@ -59,6 +60,7 @@ class SettingsRepository(private val context: Context) {
                 customInstructions = prefs[INSTRUCTIONS] ?: AssistantSettings.DEFAULT_INSTRUCTIONS,
                 preset = prefs[PRESET] ?: "JARVIS",
                 saveHistory = prefs[SAVE_HISTORY] ?: false,
+                automaticModelFallback = prefs[AUTOMATIC_MODEL_FALLBACK] ?: true,
                 addressAsSir = prefs[ADDRESS_AS_SIR] ?: false,
                 carMode = prefs[CAR_MODE] ?: false,
             )
@@ -80,6 +82,7 @@ class SettingsRepository(private val context: Context) {
             prefs[INSTRUCTIONS] = next.customInstructions
             prefs[PRESET] = next.preset
             prefs[SAVE_HISTORY] = next.saveHistory
+            prefs[AUTOMATIC_MODEL_FALLBACK] = next.automaticModelFallback
             prefs[ADDRESS_AS_SIR] = next.addressAsSir
             prefs[CAR_MODE] = next.carMode
         }
@@ -130,6 +133,7 @@ class SettingsRepository(private val context: Context) {
         val INSTRUCTIONS = stringPreferencesKey("custom_instructions")
         val PRESET = stringPreferencesKey("preset")
         val SAVE_HISTORY = booleanPreferencesKey("save_history")
+        val AUTOMATIC_MODEL_FALLBACK = booleanPreferencesKey("automatic_model_fallback")
         val ADDRESS_AS_SIR = booleanPreferencesKey("address_as_sir")
         val CAR_MODE = booleanPreferencesKey("car_mode")
         val CONVERSATION = stringPreferencesKey("conversation_history")

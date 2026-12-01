@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 class GeminiApiTest {
@@ -52,6 +53,8 @@ class GeminiApiTest {
         assertFalse(GeminiApi.isCompatibleChatModel("gemini-3.8-flash-live"))
         assertFalse(GeminiApi.isCompatibleChatModel("gemini-3.8-flash-image"))
         assertFalse(GeminiApi.isCompatibleChatModel("gemini-3.5-transcribe"))
+        assertFalse(GeminiApi.isCompatibleChatModel("gemini-3.8-flash-exp"))
+        assertFalse(GeminiApi.isCompatibleGeminiFlashModel("gemini-3.6-pro"))
         assertEquals(
             "gemini-3.6-flash",
             GeminiApi.preferredModel(listOf("gemini-3.6-pro", "gemini-3.6-flash")),
@@ -179,6 +182,143 @@ class GeminiApiTest {
                     server.takeRequest().path,
                 )
             }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun switchesToDiscoveredCompatibleFlashAfterPrimaryReturns503() = runBlocking {
+        val server = MockWebServer()
+        repeat(3) {
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":{"message":"overloaded"}}"""))
+        }
+        server.enqueue(
+            MockResponse().setBody(
+                """{"models":[
+                    {"name":"models/gemini-3.7-flash","supportedGenerationMethods":["generateContent"]},
+                    {"name":"models/gemini-3.6-pro","supportedGenerationMethods":["generateContent"]},
+                    {"name":"models/gemini-3.6-flash-image","supportedGenerationMethods":["generateContent"]},
+                    {"name":"models/gemini-3.6-flash-preview","supportedGenerationMethods":["generateContent"]}
+                ]}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """data: {"candidates":[{"content":{"parts":[{"text":"Backup response"}]}}]}""",
+            ),
+        )
+        server.start()
+        try {
+            val api = GeminiApi(OkHttpClient(), server.url("v1beta").toString().removeSuffix("/"))
+            val requestedModels = mutableListOf<String>()
+            val fallbackAttempts = mutableListOf<Pair<String, Int>>()
+            val result = api.generateWithFallback(
+                "test-key",
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                AssistantSettings(),
+                listOf(ChatTurn("user", "Earlier turn")),
+                "Current question",
+                automaticFallback = true,
+                onModelRequest = requestedModels::add,
+                onFallbackAttempt = { model, attempt -> fallbackAttempts += model to attempt },
+            )
+
+            assertEquals("Backup response", result.text)
+            assertEquals("gemini-3.7-flash", result.model)
+            assertEquals(1, result.fallbackAttempts)
+            assertEquals(listOf("gemini-3.8-flash", "gemini-3.7-flash"), requestedModels)
+            assertEquals(listOf("gemini-3.7-flash" to 1), fallbackAttempts)
+            val primaryRequests = (0..2).map { server.takeRequest() }
+            assertTrue(primaryRequests.all { it.path!!.contains("gemini-3.8-flash") })
+            assertEquals("/v1beta/models?pageSize=100", server.takeRequest().path)
+            val backupRequest = server.takeRequest()
+            assertTrue(backupRequest.path!!.contains("gemini-3.7-flash"))
+            val requestBody = JSONObject(backupRequest.body.readUtf8())
+            assertTrue(requestBody.has("systemInstruction"))
+            assertEquals("Earlier turn", requestBody.getJSONArray("contents").getJSONObject(0)
+                .getJSONArray("parts").getJSONObject(0).getString("text"))
+            assertEquals("Current question", requestBody.getJSONArray("contents").getJSONObject(1)
+                .getJSONArray("parts").getJSONObject(0).getString("text"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun retries429UsingRetryAfterAndDoesNotModelFallbackForQuotaErrors() = runBlocking {
+        val server = MockWebServer()
+        repeat(3) {
+            server.enqueue(
+                MockResponse().setResponseCode(429).setHeader("Retry-After", "0")
+                    .setBody("""{"error":{"message":"quota exceeded"}}"""),
+            )
+        }
+        server.start()
+        try {
+            val api = GeminiApi(OkHttpClient(), server.url("v1beta").toString().removeSuffix("/"))
+            try {
+                api.generateWithFallback(
+                    "test-key",
+                    "gemini-3.8-flash",
+                    "gemini-3.8-flash",
+                    AssistantSettings(),
+                    emptyList(),
+                    "Hello",
+                    automaticFallback = true,
+                )
+                throw AssertionError("Expected quota failure")
+            } catch (error: GeminiException) {
+                assertEquals(429, error.statusCode)
+                assertTrue(error.message!!.contains("quota limit"))
+                assertTrue(error.message!!.contains("quota exceeded"))
+            }
+            assertEquals(3, server.requestCount)
+            repeat(3) { assertTrue(server.takeRequest().path!!.contains("gemini-3.8-flash")) }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun repeatedNetworkTimeoutsFailOverToCompatibleFlash() = runBlocking {
+        val server = MockWebServer()
+        repeat(3) {
+            server.enqueue(
+                MockResponse().setBody("Delayed primary response")
+                    .setBodyDelay(200, TimeUnit.MILLISECONDS),
+            )
+        }
+        server.enqueue(
+            MockResponse().setBody(
+                """{"models":[{"name":"models/gemini-3.7-flash","supportedGenerationMethods":["generateContent"]}]}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """data: {"candidates":[{"content":{"parts":[{"text":"Recovered"}]}}]}""",
+            ),
+        )
+        server.start()
+        try {
+            val shortTimeoutClient = OkHttpClient.Builder()
+                .readTimeout(50, TimeUnit.MILLISECONDS)
+                .build()
+            val api = GeminiApi(shortTimeoutClient, server.url("v1beta").toString().removeSuffix("/"))
+            val result = api.generateWithFallback(
+                "test-key",
+                "gemini-3.8-flash",
+                "gemini-3.8-flash",
+                AssistantSettings(),
+                emptyList(),
+                "Hello",
+                automaticFallback = true,
+            )
+
+            assertEquals("Recovered", result.text)
+            assertEquals("gemini-3.7-flash", result.model)
+            assertEquals(5, server.requestCount)
         } finally {
             server.shutdown()
         }

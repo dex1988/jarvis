@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -46,6 +47,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -311,10 +314,15 @@ class MainActivity : ComponentActivity() {
         "Android: API ${Build.VERSION.SDK_INT} · ${Build.VERSION.RELEASE}",
         "Application: ${packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"}",
         "Microphone permission: ${if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) "granted" else "not granted"}",
-        "Selected model: ${state.settings.model.ifBlank { "none" }}",
+        "Preferred model: ${state.settings.model.ifBlank { "none" }}",
+        "Active model: ${state.activeModel ?: state.settings.model.ifBlank { "none" }}",
         "Requested model: ${state.requestedModel ?: "none yet"}",
+        "Automatic model fallback: ${state.settings.automaticModelFallback}",
+        "Fallback attempts: ${state.fallbackAttempts}",
+        "Fallback cooldown remaining: ${state.fallbackCooldownUntilMillis?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) } ?: 0L} ms",
         "API endpoint: ${state.requestEndpoint}",
         "HTTP status: ${state.httpStatusCode?.toString() ?: "not available"}",
+        "Fallback trigger HTTP status: ${state.fallbackTriggerHttpStatusCode?.toString() ?: "not applicable"}",
         "Request duration: ${state.requestDurationMillis?.let { "$it ms" } ?: "not available"}",
         "Timeouts: connect ${com.jarvis.auto.gemini.GeminiApi.CONNECT_TIMEOUT_SECONDS}s · read ${com.jarvis.auto.gemini.GeminiApi.READ_TIMEOUT_SECONDS}s · no shorter call timeout",
         "Sanitized error: ${state.sanitizedErrorResponse ?: "none"}",
@@ -375,18 +383,17 @@ private fun AssistantScreen(
             }
         }
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(7.dp).clip(CircleShape).background(if (state.status == ConversationState.ERROR) Color(0xFFFF647C) else Cyan))
             Spacer(Modifier.width(8.dp))
-            Text(statusLabel(state.status), color = Muted, fontSize = 12.sp)
-            Spacer(Modifier.width(12.dp))
-            Text(
-                state.settings.model.ifBlank { "No model selected" },
-                color = Muted,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(Modifier.weight(1f)) {
+                Text(statusLabel(state.status), color = Muted, fontSize = 12.sp)
+                Text("Preferred: ${state.settings.model.ifBlank { "No model selected" }}", color = Muted, fontSize = 10.sp)
+                Text("Active: ${state.activeModel ?: state.settings.model.ifBlank { "No model selected" }}", color = Muted, fontSize = 10.sp)
+                if (state.status == ConversationState.RECONNECTING) {
+                    Text(state.lastRequestStatus, color = Cyan, fontSize = 11.sp)
+                }
+            }
         }
         Spacer(Modifier.height(if (carMode) 12.dp else 22.dp))
         AiCore(
@@ -437,8 +444,13 @@ private fun AssistantScreen(
         }
         if (state.error != null) {
             Card(Modifier.fillMaxWidth().padding(top = 12.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFF351B27))) {
-                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(state.error, Modifier.weight(1f), color = Color(0xFFFFB8C2), fontSize = 12.sp)
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+                    Text(
+                        state.error,
+                        Modifier.weight(1f).heightIn(max = 160.dp).verticalScroll(rememberScrollState()),
+                        color = Color(0xFFFFB8C2),
+                        fontSize = 12.sp,
+                    )
                     TextButton(onClick = onClearError) { Text("DISMISS") }
                 }
             }
@@ -560,15 +572,20 @@ private fun SettingsScreen(
             }
             item {
                 SettingsCard("MODEL · DYNAMIC DISCOVERY") {
+                    Text("Preferred primary: ${state.settings.model.ifBlank { "Not selected" }}", color = Color.White, fontSize = 13.sp)
+                    Text("Currently active: ${state.activeModel ?: state.settings.model.ifBlank { "Not selected" }}", color = Muted, fontSize = 12.sp)
+                    ToggleRow("Automatic Model Fallback", state.settings.automaticModelFallback) {
+                        onUpdate { it.copy(automaticModelFallback = !it.automaticModelFallback) }
+                    }
                     if (state.models.isEmpty()) Text("Save a key and refresh to discover models available to it.", color = Muted)
                     state.models.forEach { model ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = model == state.settings.model, onClick = { onUpdate { s -> s.copy(model = model) } })
-                            Text(model, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(model, color = Color.White, fontSize = 13.sp)
                         }
                     }
                     Text(
-                        "Requests always use the selected model. If it is unavailable or overloaded, JARVIS reports the error without switching models.",
+                        "Gemini 3.8 Flash stays preferred. When it is overloaded, JARVIS can try up to three discovered, compatible Gemini Flash backups and return to the preferred model after 15 minutes.",
                         color = Muted,
                         fontSize = 11.sp,
                     )
@@ -779,10 +796,15 @@ private fun DiagnosticsScreen(
             "Foreground voice session" to "Service declared; active only during an in-app voice capture",
             "Assistant role" to "Not requested",
             "Gemini connection" to state.lastRequestStatus,
-            "Selected model" to state.settings.model.ifBlank { "None selected" },
+            "Preferred model" to state.settings.model.ifBlank { "None selected" },
+            "Active model" to (state.activeModel ?: state.settings.model.ifBlank { "None selected" }),
             "Actually requested model" to (state.requestedModel ?: "No request sent"),
+            "Automatic model fallback" to if (state.settings.automaticModelFallback) "Enabled" else "Disabled",
+            "Fallback attempts" to state.fallbackAttempts.toString(),
+            "Fallback cooldown remaining" to "${state.fallbackCooldownUntilMillis?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) } ?: 0L} ms",
             "API endpoint" to state.requestEndpoint,
             "HTTP status" to (state.httpStatusCode?.toString() ?: "Not available"),
+            "Fallback trigger HTTP status" to (state.fallbackTriggerHttpStatusCode?.toString() ?: "Not applicable"),
             "Request duration" to (state.requestDurationMillis?.let { "$it ms" } ?: "Not available"),
             "Timeout configuration" to "Connect ${com.jarvis.auto.gemini.GeminiApi.CONNECT_TIMEOUT_SECONDS}s · read ${com.jarvis.auto.gemini.GeminiApi.READ_TIMEOUT_SECONDS}s · no shorter outer timeout",
             "Sanitized error response" to (state.sanitizedErrorResponse ?: "None"),

@@ -32,6 +32,10 @@ data class JarvisUiState(
     val lastRequestStatus: String = "Not connected",
     val streamingResponse: String? = null,
     val requestedModel: String? = null,
+    val activeModel: String? = null,
+    val fallbackAttempts: Int = 0,
+    val fallbackCooldownUntilMillis: Long? = null,
+    val fallbackTriggerHttpStatusCode: Int? = null,
     val requestEndpoint: String = GeminiApi.DEFAULT_BASE_URL,
     val httpStatusCode: Int? = null,
     val sanitizedErrorResponse: String? = null,
@@ -47,6 +51,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var conversation = mutableListOf<ChatTurn>()
     private var requestInFlight = false
     private var requestJob: Job? = null
+    private var activeModel: String? = null
+    private var fallbackCooldownUntilMillis: Long? = null
 
     init {
         viewModelScope.launch {
@@ -97,7 +103,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteApiKey() = viewModelScope.launch {
         try {
             apiKeyStore.clear()
-            mutableState.update { it.copy(hasApiKey = false, models = emptyList(), status = ConversationState.DISCONNECTED) }
+            activeModel = null
+            fallbackCooldownUntilMillis = null
+            mutableState.update {
+                it.copy(
+                    hasApiKey = false,
+                    models = emptyList(),
+                    status = ConversationState.DISCONNECTED,
+                    activeModel = null,
+                    fallbackCooldownUntilMillis = null,
+                )
+            }
         } catch (error: Exception) {
             showError(error.message ?: "Could not delete the API key.")
         }
@@ -133,16 +149,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startRequest(prompt: String, addToConversation: Boolean, connectionTest: Boolean = false) {
         requestInFlight = true
-        val selectedModel = mutableState.value.settings.model
+        val requestSettings = mutableState.value.settings
+        val selectedModel = requestSettings.model
+        val now = System.currentTimeMillis()
+        val isCoolingDown = fallbackCooldownUntilMillis?.let { it > now } == true
+        val startingModel = if (
+            requestSettings.automaticModelFallback &&
+            isCoolingDown &&
+            activeModel != null &&
+            activeModel != selectedModel
+        ) activeModel!! else selectedModel
+        if (startingModel == selectedModel) {
+            activeModel = selectedModel
+            fallbackCooldownUntilMillis = null
+        }
         val startedAt = SystemClock.elapsedRealtime()
-        val endpoint = runCatching { gemini.endpointForModel(selectedModel) }.getOrDefault("Not configured")
+        val endpoint = runCatching { gemini.endpointForModel(startingModel) }.getOrDefault("Not configured")
         mutableState.update {
             it.copy(
                 transcript = if (addToConversation) it.transcript + TranscriptItem("user", prompt) else it.transcript,
                 status = ConversationState.PROCESSING,
                 error = null,
                 streamingResponse = null,
-                requestedModel = selectedModel.ifBlank { null },
+                requestedModel = startingModel.ifBlank { null },
+                activeModel = startingModel.ifBlank { null },
+                fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
+                fallbackTriggerHttpStatusCode = null,
                 requestEndpoint = endpoint,
                 httpStatusCode = null,
                 sanitizedErrorResponse = null,
@@ -154,12 +186,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val key = apiKeyStore.read() ?: error("Add your Gemini API key in Settings.")
                 if (selectedModel.isBlank()) error("Select a Gemini text model in Settings before sending a request.")
-                val response = gemini.generateStreaming(
+                val generation = gemini.generateWithFallback(
                     key,
                     selectedModel,
-                    mutableState.value.settings,
+                    startingModel,
+                    requestSettings,
                     if (addToConversation) conversation.toList() else emptyList(),
                     prompt,
+                    requestSettings.automaticModelFallback,
                     onText = { partial ->
                         mutableState.update {
                             it.copy(streamingResponse = partial, status = ConversationState.PROCESSING)
@@ -170,14 +204,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(
                                 streamingResponse = null,
                                 status = ConversationState.RECONNECTING,
-                                lastRequestStatus = "Network interruption · retrying selected model",
+                                lastRequestStatus = "Temporary interruption · retrying ${it.requestedModel ?: "Gemini model"}",
                             )
                         }
                     },
                     onHttpStatus = { status ->
                         mutableState.update { it.copy(httpStatusCode = status) }
                     },
+                    onModelRequest = { model ->
+                        activeModel = model
+                        mutableState.update {
+                            it.copy(
+                                activeModel = model,
+                                requestedModel = model,
+                                requestEndpoint = gemini.endpointForModel(model),
+                            )
+                        }
+                    },
+                    onFallbackStarted = {
+                        mutableState.update {
+                            it.copy(
+                                status = ConversationState.RECONNECTING,
+                                streamingResponse = null,
+                                lastRequestStatus = "Primary model busy — switching to backup",
+                                fallbackTriggerHttpStatusCode = it.httpStatusCode,
+                            )
+                        }
+                    },
+                    onFallbackAttempt = { candidate, attempt ->
+                        mutableState.update {
+                            it.copy(
+                                fallbackAttempts = it.fallbackAttempts + 1,
+                                status = ConversationState.RECONNECTING,
+                                streamingResponse = null,
+                                lastRequestStatus = if (attempt == 1) {
+                                    "Primary model busy — switching to backup"
+                                } else {
+                                    "Backup model busy — trying $candidate"
+                                },
+                            )
+                        }
+                    },
                 )
+                val response = generation.text
+                activeModel = generation.model
+                fallbackCooldownUntilMillis = if (generation.model != selectedModel) {
+                    System.currentTimeMillis() + FALLBACK_COOLDOWN_MILLIS
+                } else {
+                    null
+                }
                 if (addToConversation) {
                     conversation += ChatTurn("user", prompt)
                     conversation += ChatTurn("model", response)
@@ -191,11 +266,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         transcript = if (addToConversation) it.transcript + TranscriptItem("assistant", response) else it.transcript,
                         status = if (connectionTest) ConversationState.READY else ConversationState.SPEAKING,
                         streamingResponse = null,
+                        activeModel = generation.model,
+                        fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
                         requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
                         lastRequestStatus = if (connectionTest) {
-                            "Gemini connection succeeded · $selectedModel"
+                            "Gemini connection succeeded · ${generation.model}"
                         } else {
-                            "Connected · $selectedModel · streaming text generation"
+                            "Connected · ${generation.model} · streaming text generation"
                         },
                     )
                 }
@@ -218,6 +295,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         streamingResponse = null,
                         httpStatusCode = (error as? GeminiException)?.statusCode ?: it.httpStatusCode,
                         sanitizedErrorResponse = (error as? GeminiException)?.sanitizedResponse ?: message.take(1000),
+                        activeModel = activeModel,
+                        fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
                         requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
                         lastRequestStatus = message,
                     )
@@ -259,7 +338,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val current = mutableState.value.settings
             val updated = transform(current)
-            mutableState.update { it.copy(settings = updated) }
+            if (current.model != updated.model || !updated.automaticModelFallback) {
+                activeModel = updated.model
+                fallbackCooldownUntilMillis = null
+            }
+            mutableState.update {
+                it.copy(
+                    settings = updated,
+                    activeModel = activeModel,
+                    fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
+                )
+            }
             settingsRepository.update { updated }
             if (current.saveHistory && !updated.saveHistory) {
                 settingsRepository.clearConversation()
@@ -273,5 +362,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun showError(message: String) {
         mutableState.update { it.copy(error = message, status = ConversationState.ERROR, lastRequestStatus = message) }
+    }
+
+    companion object {
+        const val FALLBACK_COOLDOWN_MILLIS = 15 * 60 * 1_000L
     }
 }

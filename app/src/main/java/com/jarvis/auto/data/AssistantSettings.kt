@@ -18,6 +18,7 @@ data class AssistantSettings(
     val customInstructions: String = DEFAULT_INSTRUCTIONS,
     val preset: String = "JARVIS",
     val saveHistory: Boolean = false,
+    val automaticModelFallback: Boolean = true,
     val addressAsSir: Boolean = false,
     val carMode: Boolean = false,
 ) {
