@@ -4,10 +4,16 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.jarvis.auto.data.AssistantSettings
+import com.jarvis.auto.data.AiProvider
+import com.jarvis.auto.data.ProviderConfig
 import com.jarvis.auto.data.SettingsRepository
 import com.jarvis.auto.gemini.ChatTurn
 import com.jarvis.auto.gemini.GeminiApi
 import com.jarvis.auto.gemini.GeminiException
+import com.jarvis.auto.provider.OpenAiCompatibleApi
+import com.jarvis.auto.provider.ProviderApiException
+import com.jarvis.auto.provider.ProviderModel
+import com.jarvis.auto.provider.ProviderPolicy
 import com.jarvis.auto.security.ApiKeyStore
 import com.jarvis.auto.voice.ConversationState
 import com.jarvis.auto.voice.transitionTo
@@ -19,6 +25,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 data class TranscriptItem(val role: String, val text: String)
 
@@ -27,12 +34,16 @@ data class JarvisUiState(
     val status: ConversationState = ConversationState.DISCONNECTED,
     val transcript: List<TranscriptItem> = emptyList(),
     val models: List<String> = emptyList(),
+    val providerModels: Map<String, List<ProviderModel>> = emptyMap(),
+    val providerKeys: Map<String, Boolean> = emptyMap(),
+    val providerDiagnostics: Map<String, String> = emptyMap(),
     val hasApiKey: Boolean = false,
     val error: String? = null,
     val lastRequestStatus: String = "Not connected",
     val streamingResponse: String? = null,
     val requestedModel: String? = null,
     val activeModel: String? = null,
+    val activeProviderId: String? = null,
     val fallbackAttempts: Int = 0,
     val fallbackCooldownUntilMillis: Long? = null,
     val fallbackTriggerHttpStatusCode: Int? = null,
@@ -46,12 +57,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepository = SettingsRepository(application)
     private val apiKeyStore = ApiKeyStore(application)
     private val gemini = GeminiApi()
+    private val openAi = OpenAiCompatibleApi()
     private val mutableState = MutableStateFlow(JarvisUiState())
     val state: StateFlow<JarvisUiState> = mutableState.asStateFlow()
     private var conversation = mutableListOf<ChatTurn>()
     private var requestInFlight = false
     private var requestJob: Job? = null
     private var activeModel: String? = null
+    private var activeProviderId: String? = null
     private var fallbackCooldownUntilMillis: Long? = null
 
     init {
@@ -76,12 +89,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             try {
-                val hasKey = !apiKeyStore.read().isNullOrBlank()
+                val keys = AiProvider.entries.associate { provider ->
+                    provider.id to !apiKeyStore.read(provider.id).isNullOrBlank()
+                }
+                val hasKey = keys[AiProvider.GEMINI.id] == true
+                val hasAnyKey = keys.values.any { it }
                 mutableState.update {
                     it.copy(
                         hasApiKey = hasKey,
-                        status = if (hasKey) ConversationState.READY else it.status,
-                        lastRequestStatus = if (hasKey) "Key saved · connect by refreshing models" else it.lastRequestStatus,
+                        providerKeys = keys,
+                        status = if (hasAnyKey) ConversationState.READY else it.status,
+                        lastRequestStatus = if (hasAnyKey) "Provider key saved · discover models or test a connection" else it.lastRequestStatus,
                     )
                 }
             } catch (error: Exception) {
@@ -91,26 +109,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveApiKey(value: String) = viewModelScope.launch {
+        saveApiKey(AiProvider.GEMINI.id, value)
+    }
+
+    fun saveApiKey(providerId: String, value: String) = viewModelScope.launch {
         try {
-            apiKeyStore.save(value.trim())
-            mutableState.update { it.copy(hasApiKey = true, error = null) }
-            refreshModels()
+            val provider = AiProvider.fromId(providerId) ?: error("Unknown AI provider.")
+            apiKeyStore.save(provider.id, value.trim())
+            mutableState.update {
+                it.copy(
+                    hasApiKey = if (provider == AiProvider.GEMINI) true else it.hasApiKey,
+                    providerKeys = it.providerKeys + (provider.id to true),
+                    status = ConversationState.READY,
+                    lastRequestStatus = "${provider.label} key saved securely",
+                    error = null,
+                )
+            }
+            refreshModels(provider.id)
         } catch (error: Exception) {
             showError(error.message ?: "Could not securely save the API key.")
         }
     }
 
     fun deleteApiKey() = viewModelScope.launch {
+        deleteApiKey(AiProvider.GEMINI.id)
+    }
+
+    fun deleteApiKey(providerId: String) = viewModelScope.launch {
         try {
-            apiKeyStore.clear()
-            activeModel = null
-            fallbackCooldownUntilMillis = null
+            val provider = AiProvider.fromId(providerId) ?: error("Unknown AI provider.")
+            apiKeyStore.clear(provider.id)
+            if (activeProviderId == provider.id) {
+                activeModel = null
+                fallbackCooldownUntilMillis = null
+            }
             mutableState.update {
                 it.copy(
-                    hasApiKey = false,
-                    models = emptyList(),
-                    status = ConversationState.DISCONNECTED,
-                    activeModel = null,
+                    hasApiKey = if (provider == AiProvider.GEMINI) false else it.hasApiKey,
+                    providerKeys = it.providerKeys + (provider.id to false),
+                    providerModels = it.providerModels - provider.id,
+                    models = if (provider == AiProvider.GEMINI) emptyList() else it.models,
+                    status = if (it.providerKeys.any { entry -> entry.key != provider.id && entry.value }) it.status else ConversationState.DISCONNECTED,
+                    activeModel = if (activeProviderId == provider.id) null else it.activeModel,
+                    activeProviderId = if (activeProviderId == provider.id) null else it.activeProviderId,
                     fallbackCooldownUntilMillis = null,
                 )
             }
@@ -120,19 +161,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshModels() = viewModelScope.launch {
+        refreshModels(AiProvider.GEMINI.id)
+    }
+
+    fun refreshModels(providerId: String) = viewModelScope.launch {
         try {
-            val key = apiKeyStore.read() ?: error("Enter a Gemini API key first.")
-            val models = gemini.listModels(key)
-            if (models.isEmpty()) error("This API key returned no models that support text generation.")
-            val oldModel = mutableState.value.settings.model
-            if (oldModel !in models) {
-                val preferred = GeminiApi.preferredModel(models)
-                    ?: error("This API key returned no compatible Gemini conversation models.")
-                updateSettings { it.copy(model = preferred) }
+            val provider = AiProvider.fromId(providerId) ?: error("Unknown AI provider.")
+            val key = apiKeyStore.read(provider.id) ?: error("Add a ${provider.label} API key first.")
+            val config = currentProviderConfig(provider)
+            val models = discoverModels(provider, key, config.endpoint)
+            val eligible = ProviderPolicy.eligibleModels(models, config.freeOnly)
+            mutableState.update {
+                it.copy(
+                    models = if (provider == AiProvider.GEMINI) eligible.map(ProviderModel::id) else it.models,
+                    providerModels = it.providerModels + (provider.id to eligible),
+                    providerDiagnostics = it.providerDiagnostics + (provider.id to "${eligible.size} eligible models discovered"),
+                    error = null,
+                    status = ConversationState.READY,
+                    lastRequestStatus = "${provider.label} models refreshed",
+                )
             }
-            mutableState.update { it.copy(models = models, error = null, status = ConversationState.READY, lastRequestStatus = "Models loaded from Google") }
+            val existingModel = providerModel(config, provider)
+            if (existingModel !in eligible.map(ProviderModel::id)) {
+                val preferred = preferredModel(provider, eligible)
+                if (preferred != null) {
+                    updateProviderConfig(provider.id) { it.copy(model = preferred) }
+                } else {
+                    updateProviderConfig(provider.id) { it.copy(model = "") }
+                    if (config.freeOnly) {
+                        mutableState.update {
+                            it.copy(providerDiagnostics = it.providerDiagnostics + (provider.id to "No models have verified zero pricing; disable Free Only to use this provider."))
+                        }
+                    }
+                }
+            }
         } catch (error: Exception) {
-            showError(error.message ?: "Could not load Gemini models.")
+            mutableState.update {
+                it.copy(providerDiagnostics = it.providerDiagnostics + (providerId to (error.message ?: "Model discovery failed")))
+            }
+            showError(error.message ?: "Could not load provider models.")
         }
     }
 
@@ -143,28 +210,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testGeminiConnection() {
-        if (requestInFlight) return
-        startRequest("Reply with exactly: JARVIS connection OK.", addToConversation = false, connectionTest = true)
+        testProviderConnection(AiProvider.GEMINI.id)
     }
 
-    private fun startRequest(prompt: String, addToConversation: Boolean, connectionTest: Boolean = false) {
+    fun testProviderConnection(providerId: String) {
+        if (requestInFlight) return
+        startRequest(
+            "Reply with exactly: JARVIS connection OK.",
+            addToConversation = false,
+            connectionTest = true,
+            onlyProviderId = providerId,
+        )
+    }
+
+    private fun startRequest(
+        prompt: String,
+        addToConversation: Boolean,
+        connectionTest: Boolean = false,
+        onlyProviderId: String? = null,
+    ) {
         requestInFlight = true
         val requestSettings = mutableState.value.settings
-        val selectedModel = requestSettings.model
         val now = System.currentTimeMillis()
         val isCoolingDown = fallbackCooldownUntilMillis?.let { it > now } == true
-        val startingModel = if (
-            requestSettings.automaticModelFallback &&
-            isCoolingDown &&
-            activeModel != null &&
-            activeModel != selectedModel
-        ) activeModel!! else selectedModel
-        if (startingModel == selectedModel) {
-            activeModel = selectedModel
+        val orderedProviders = requestSettings.providers.filter {
+            (it.enabled || onlyProviderId == it.providerId) &&
+                (onlyProviderId == null || it.providerId == onlyProviderId)
+        }
+        val startingProviderId = if (requestSettings.automaticModelFallback && isCoolingDown &&
+            activeProviderId != null && orderedProviders.any { it.providerId == activeProviderId }
+        ) activeProviderId!! else orderedProviders.firstOrNull()?.providerId
+        if (startingProviderId == orderedProviders.firstOrNull()?.providerId) {
             fallbackCooldownUntilMillis = null
         }
         val startedAt = SystemClock.elapsedRealtime()
-        val endpoint = runCatching { gemini.endpointForModel(startingModel) }.getOrDefault("Not configured")
+        val startingConfig = startingProviderId?.let { id -> requestSettings.providers.firstOrNull { it.providerId == id } }
+        val startingModel = startingConfig?.let { config ->
+            AiProvider.fromId(config.providerId)?.let { providerModel(config, it) }
+        }.orEmpty()
+        val endpoint = startingProviderId?.let { id ->
+            AiProvider.fromId(id)?.let { providerEndpoint(it, startingConfig?.endpoint.orEmpty(), startingModel) }
+        } ?: "Not configured"
         mutableState.update {
             it.copy(
                 transcript = if (addToConversation) it.transcript + TranscriptItem("user", prompt) else it.transcript,
@@ -173,89 +259,133 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 streamingResponse = null,
                 requestedModel = startingModel.ifBlank { null },
                 activeModel = startingModel.ifBlank { null },
+                activeProviderId = startingProviderId,
                 fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
                 fallbackTriggerHttpStatusCode = null,
                 requestEndpoint = endpoint,
                 httpStatusCode = null,
                 sanitizedErrorResponse = null,
                 requestDurationMillis = null,
-                lastRequestStatus = if (connectionTest) "Testing selected Gemini model…" else "Sending request…",
+                lastRequestStatus = if (connectionTest) "Testing ${startingProviderId?.let(AiProvider::fromId)?.label ?: "selected provider"}…" else "Sending request…",
             )
         }
         requestJob = viewModelScope.launch {
             try {
-                val key = apiKeyStore.read() ?: error("Add your Gemini API key in Settings.")
-                if (selectedModel.isBlank()) error("Select a Gemini text model in Settings before sending a request.")
-                val generation = gemini.generateWithFallback(
-                    key,
-                    selectedModel,
-                    startingModel,
-                    requestSettings,
-                    if (addToConversation) conversation.toList() else emptyList(),
-                    prompt,
-                    requestSettings.automaticModelFallback,
-                    onText = { partial ->
-                        mutableState.update {
-                            it.copy(streamingResponse = partial, status = ConversationState.PROCESSING)
+                val candidates = orderedProviders.mapNotNull { config ->
+                    AiProvider.fromId(config.providerId)?.let { it to config }
+                }.filter { (provider, _) -> mutableState.value.providerKeys[provider.id] == true }
+                if (candidates.isEmpty()) error("Enable a provider and add its API key in Settings.")
+                var response: String? = null
+                var responseProvider: AiProvider? = null
+                var responseModel = ""
+                var lastError: Exception? = null
+                for ((provider, config) in candidates) {
+                    val key = apiKeyStore.read(provider.id) ?: continue
+                    try {
+                        val models = if (config.freeOnly || providerModel(config, provider).isBlank()) {
+                            discoverModels(provider, key, config.endpoint)
+                        } else {
+                            mutableState.value.providerModels[provider.id].orEmpty()
                         }
-                    },
-                    onRetry = {
+                        val eligible = ProviderPolicy.eligibleModels(models, config.freeOnly)
+                        val selected = providerModel(config, provider)
+                        val model = if (selected in eligible.map(ProviderModel::id)) {
+                            selected
+                        } else if (selected.isNotBlank() && !config.freeOnly) {
+                            selected
+                        } else {
+                            preferredModel(provider, eligible).orEmpty()
+                        }
+                        if (model.isBlank()) {
+                            if (config.freeOnly) {
+                                mutableState.update {
+                                    it.copy(providerDiagnostics = it.providerDiagnostics +
+                                        (provider.id to "No verified free models are available."))
+                                }
+                            }
+                            continue
+                        }
+                        updateActiveProvider(provider, model, config.endpoint)
+                        val turns = if (addToConversation) conversation.toList() else emptyList()
+                        response = if (provider == AiProvider.GEMINI) {
+                            gemini.generateStreaming(
+                                key,
+                                model,
+                                requestSettings,
+                                turns,
+                                prompt,
+                                onText = { partial -> updateStreamingText(partial) },
+                                onRetry = { updateRetryStatus(provider, model) },
+                                onHttpStatus = { status -> mutableState.update { it.copy(httpStatusCode = status) } },
+                            )
+                        } else {
+                            openAi.generateStreaming(
+                                provider,
+                                key,
+                                model,
+                                config.endpoint,
+                                requestSettings,
+                                turns,
+                                prompt,
+                                onText = { partial -> updateStreamingText(partial) },
+                                onHttpStatus = { status -> mutableState.update { it.copy(httpStatusCode = status) } },
+                            )
+                        }
+                        responseProvider = provider
+                        responseModel = model
+                        mutableState.update {
+                            it.copy(providerDiagnostics = it.providerDiagnostics + (provider.id to "Connection succeeded · $model"))
+                        }
+                        break
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        lastError = error
+                        val status = when (error) {
+                            is GeminiException -> error.statusCode
+                            is ProviderApiException -> error.statusCode
+                            else -> null
+                        }
+                        val networkFailure = error is IOException &&
+                            error !is ProviderApiException &&
+                            status == null
+                        val shouldFailOver = ProviderPolicy.shouldSwitchProvider(
+                            requestSettings.automaticModelFallback,
+                            status,
+                            networkFailure,
+                        )
                         mutableState.update {
                             it.copy(
-                                streamingResponse = null,
+                                httpStatusCode = status ?: it.httpStatusCode,
+                                providerDiagnostics = it.providerDiagnostics +
+                                    (provider.id to listOfNotNull(status?.let { code -> "HTTP $code" }, error.message)
+                                        .joinToString(" · ").ifBlank { "Provider request failed" }),
+                                fallbackTriggerHttpStatusCode = status ?: it.httpStatusCode,
+                            )
+                        }
+                        if (!shouldFailOver || onlyProviderId != null) throw error
+                        mutableState.update {
+                            it.copy(
                                 status = ConversationState.RECONNECTING,
-                                lastRequestStatus = "Temporary interruption · retrying ${it.requestedModel ?: "Gemini model"}",
-                            )
-                        }
-                    },
-                    onHttpStatus = { status ->
-                        mutableState.update { it.copy(httpStatusCode = status) }
-                    },
-                    onModelRequest = { model ->
-                        activeModel = model
-                        mutableState.update {
-                            it.copy(
-                                activeModel = model,
-                                requestedModel = model,
-                                requestEndpoint = gemini.endpointForModel(model),
-                            )
-                        }
-                    },
-                    onFallbackStarted = {
-                        mutableState.update {
-                            it.copy(
-                                status = ConversationState.RECONNECTING,
                                 streamingResponse = null,
-                                lastRequestStatus = "Primary model busy — switching to backup",
-                                fallbackTriggerHttpStatusCode = it.httpStatusCode,
-                            )
-                        }
-                    },
-                    onFallbackAttempt = { candidate, attempt ->
-                        mutableState.update {
-                            it.copy(
                                 fallbackAttempts = it.fallbackAttempts + 1,
-                                status = ConversationState.RECONNECTING,
-                                streamingResponse = null,
-                                lastRequestStatus = if (attempt == 1) {
-                                    "Primary model busy — switching to backup"
-                                } else {
-                                    "Backup model busy — trying $candidate"
-                                },
+                                lastRequestStatus = "${provider.label} unavailable · switching provider",
                             )
                         }
-                    },
-                )
-                val response = generation.text
-                activeModel = generation.model
-                fallbackCooldownUntilMillis = if (generation.model != selectedModel) {
+                    }
+                }
+                val finalResponse = response ?: throw (lastError ?: IOException("No enabled provider has a usable model."))
+                val succeededProvider = requireNotNull(responseProvider)
+                activeModel = responseModel
+                val selectedProvider = orderedProviders.firstOrNull()?.providerId
+                fallbackCooldownUntilMillis = if (succeededProvider.id != selectedProvider) {
                     System.currentTimeMillis() + FALLBACK_COOLDOWN_MILLIS
                 } else {
                     null
                 }
                 if (addToConversation) {
                     conversation += ChatTurn("user", prompt)
-                    conversation += ChatTurn("model", response)
+                    conversation += ChatTurn("model", finalResponse)
                     if (conversation.size > 24) conversation = conversation.takeLast(24).toMutableList()
                     if (mutableState.value.settings.saveHistory) {
                         settingsRepository.saveConversation(conversation.map { it.role to it.text })
@@ -263,16 +393,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 mutableState.update {
                     it.copy(
-                        transcript = if (addToConversation) it.transcript + TranscriptItem("assistant", response) else it.transcript,
+                        transcript = if (addToConversation) it.transcript + TranscriptItem("assistant", finalResponse) else it.transcript,
                         status = if (connectionTest) ConversationState.READY else ConversationState.SPEAKING,
                         streamingResponse = null,
-                        activeModel = generation.model,
+                        activeModel = responseModel,
+                        activeProviderId = succeededProvider.id,
                         fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
                         requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
                         lastRequestStatus = if (connectionTest) {
-                            "Gemini connection succeeded · ${generation.model}"
+                            "${succeededProvider.label} connection succeeded · $responseModel"
                         } else {
-                            "Connected · ${generation.model} · streaming text generation"
+                            "Connected · ${succeededProvider.label} · $responseModel · streaming text generation"
                         },
                     )
                 }
@@ -293,9 +424,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         status = ConversationState.ERROR,
                         error = message,
                         streamingResponse = null,
-                        httpStatusCode = (error as? GeminiException)?.statusCode ?: it.httpStatusCode,
+                        httpStatusCode = when (error) {
+                            is GeminiException -> error.statusCode
+                            is ProviderApiException -> error.statusCode
+                            else -> null
+                        } ?: it.httpStatusCode,
                         sanitizedErrorResponse = (error as? GeminiException)?.sanitizedResponse ?: message.take(1000),
                         activeModel = activeModel,
+                        activeProviderId = activeProviderId,
                         fallbackCooldownUntilMillis = fallbackCooldownUntilMillis,
                         requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
                         lastRequestStatus = message,
@@ -338,7 +474,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val current = mutableState.value.settings
             val updated = transform(current)
-            if (current.model != updated.model || !updated.automaticModelFallback) {
+            if (current.model != updated.model || !updated.automaticModelFallback ||
+                current.providers != updated.providers
+            ) {
                 activeModel = updated.model
                 fallbackCooldownUntilMillis = null
             }
@@ -357,6 +495,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         } catch (error: Exception) {
             showError(error.message ?: "Could not save settings.")
+        }
+    }
+
+    fun updateProviderConfig(providerId: String, transform: (ProviderConfig) -> ProviderConfig) {
+        updateSettings { current ->
+            val providers = current.providers.map { config ->
+                if (config.providerId == providerId) transform(config) else config
+            }
+            val geminiModel = providers.firstOrNull { it.providerId == AiProvider.GEMINI.id }?.model ?: current.model
+            current.copy(providers = providers, model = geminiModel)
+        }
+    }
+
+    fun moveProvider(providerId: String, direction: Int) = updateSettings { current ->
+        val index = current.providers.indexOfFirst { it.providerId == providerId }
+        val target = (index + direction).coerceIn(0, current.providers.lastIndex)
+        if (index < 0 || target == index) current else current.copy(
+            providers = current.providers.toMutableList().apply {
+                add(target, removeAt(index))
+            },
+        )
+    }
+
+    private fun currentProviderConfig(provider: AiProvider): ProviderConfig =
+        mutableState.value.settings.providers.firstOrNull { it.providerId == provider.id }
+            ?: ProviderConfig(provider.id, true, provider.newProvider)
+
+    private fun providerModel(config: ProviderConfig, provider: AiProvider): String =
+        if (provider == AiProvider.GEMINI) mutableState.value.settings.model.ifBlank { config.model } else config.model
+
+    private suspend fun discoverModels(provider: AiProvider, key: String, endpoint: String): List<ProviderModel> =
+        if (provider == AiProvider.GEMINI) gemini.listModels(key).map { ProviderModel(it, free = false) }
+        else openAi.listModels(provider, key, endpoint)
+
+    private fun preferredModel(provider: AiProvider, models: List<ProviderModel>): String? {
+        val ids = models.map(ProviderModel::id)
+        val preference = when (provider) {
+            AiProvider.GEMINI -> GeminiApi.preferredModel(ids)
+            AiProvider.GROQ -> "openai/gpt-oss-120b".takeIf { it in ids }
+            AiProvider.OPENROUTER, AiProvider.MISTRAL, AiProvider.CUSTOM -> ids.firstOrNull()
+        }
+        return preference ?: ids.firstOrNull()
+    }
+
+    private fun providerEndpoint(provider: AiProvider, endpoint: String, model: String): String =
+        if (provider == AiProvider.GEMINI) gemini.endpointForModel(model)
+        else endpoint.ifBlank { provider.baseUrl }.trimEnd('/') + "/chat/completions"
+
+    private fun updateActiveProvider(provider: AiProvider, model: String, endpoint: String) {
+        activeModel = model
+        activeProviderId = provider.id
+        mutableState.update {
+            it.copy(
+                activeModel = model,
+                activeProviderId = provider.id,
+                requestedModel = model,
+                requestEndpoint = providerEndpoint(provider, endpoint, model),
+                status = ConversationState.PROCESSING,
+            )
+        }
+    }
+
+    private fun updateStreamingText(partial: String) {
+        mutableState.update { it.copy(streamingResponse = partial, status = ConversationState.PROCESSING) }
+    }
+
+    private fun updateRetryStatus(provider: AiProvider, model: String) {
+        mutableState.update {
+            it.copy(
+                streamingResponse = null,
+                status = ConversationState.RECONNECTING,
+                lastRequestStatus = "Temporary interruption · retrying ${provider.label} · $model",
+            )
         }
     }
 

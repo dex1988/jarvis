@@ -35,6 +35,7 @@ class SettingsRepository(private val context: Context) {
             preset = prefs[PRESET] ?: "JARVIS",
             saveHistory = prefs[SAVE_HISTORY] ?: false,
             automaticModelFallback = prefs[AUTOMATIC_MODEL_FALLBACK] ?: true,
+            providers = decodeProviders(prefs[PROVIDERS]),
             addressAsSir = prefs[ADDRESS_AS_SIR] ?: false,
             carMode = prefs[CAR_MODE] ?: false,
         )
@@ -61,6 +62,7 @@ class SettingsRepository(private val context: Context) {
                 preset = prefs[PRESET] ?: "JARVIS",
                 saveHistory = prefs[SAVE_HISTORY] ?: false,
                 automaticModelFallback = prefs[AUTOMATIC_MODEL_FALLBACK] ?: true,
+                providers = decodeProviders(prefs[PROVIDERS]),
                 addressAsSir = prefs[ADDRESS_AS_SIR] ?: false,
                 carMode = prefs[CAR_MODE] ?: false,
             )
@@ -83,6 +85,18 @@ class SettingsRepository(private val context: Context) {
             prefs[PRESET] = next.preset
             prefs[SAVE_HISTORY] = next.saveHistory
             prefs[AUTOMATIC_MODEL_FALLBACK] = next.automaticModelFallback
+            prefs[PROVIDERS] = JSONArray().apply {
+                next.providers.forEach { provider ->
+                    put(
+                        JSONObject()
+                            .put("id", provider.providerId)
+                            .put("enabled", provider.enabled)
+                            .put("freeOnly", provider.freeOnly)
+                            .put("model", provider.model)
+                            .put("endpoint", provider.endpoint),
+                    )
+                }
+            }.toString()
             prefs[ADDRESS_AS_SIR] = next.addressAsSir
             prefs[CAR_MODE] = next.carMode
         }
@@ -116,6 +130,29 @@ class SettingsRepository(private val context: Context) {
     }
 
     private companion object {
+        fun decodeProviders(value: String?): List<ProviderConfig> {
+            val defaults = ProviderConfig.defaults().associateBy { it.providerId }
+            if (value.isNullOrBlank()) return ProviderConfig.defaults()
+            val saved = JSONArray(value)
+            val decoded = linkedMapOf<String, ProviderConfig>()
+            for (index in 0 until saved.length()) {
+                val item = saved.optJSONObject(index) ?: continue
+                val id = item.optString("id")
+                val provider = AiProvider.fromId(id) ?: continue
+                if (provider.id in decoded) continue
+                val fallback = defaults.getValue(id)
+                decoded[provider.id] = ProviderConfig(
+                    providerId = provider.id,
+                    enabled = item.optBoolean("enabled", fallback.enabled),
+                    freeOnly = item.optBoolean("freeOnly", fallback.freeOnly),
+                    model = item.optString("model", fallback.model),
+                    endpoint = item.optString("endpoint", fallback.endpoint),
+                )
+            }
+            return decoded.values.toList() +
+                ProviderConfig.defaults().filterNot { it.providerId in decoded }
+        }
+
         val NAME = stringPreferencesKey("assistant_name")
         val MODEL = stringPreferencesKey("model")
         val LANGUAGE = stringPreferencesKey("language")
@@ -134,6 +171,7 @@ class SettingsRepository(private val context: Context) {
         val PRESET = stringPreferencesKey("preset")
         val SAVE_HISTORY = booleanPreferencesKey("save_history")
         val AUTOMATIC_MODEL_FALLBACK = booleanPreferencesKey("automatic_model_fallback")
+        val PROVIDERS = stringPreferencesKey("providers")
         val ADDRESS_AS_SIR = booleanPreferencesKey("address_as_sir")
         val CAR_MODE = booleanPreferencesKey("car_mode")
         val CONVERSATION = stringPreferencesKey("conversation_history")

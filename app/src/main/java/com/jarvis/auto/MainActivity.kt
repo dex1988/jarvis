@@ -89,7 +89,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.net.URI
 import com.jarvis.auto.data.AssistantSettings
+import com.jarvis.auto.data.AiProvider
+import com.jarvis.auto.data.ProviderConfig
+import com.jarvis.auto.provider.ProviderModel
 import com.jarvis.auto.voice.ConversationState
 import java.util.Locale
 
@@ -118,6 +122,7 @@ class MainActivity : ComponentActivity() {
             val state by vm.state.collectAsState()
             var screen by remember { mutableStateOf("assistant") }
             var keyInput by remember { mutableStateOf("") }
+            var keyProviderId by remember { mutableStateOf(AiProvider.GEMINI.id) }
             var showKeyDialog by remember { mutableStateOf(false) }
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions(),
@@ -177,10 +182,17 @@ class MainActivity : ComponentActivity() {
                             state = state,
                             voices = availableVoices,
                             onBack = { screen = "assistant" },
-                            onShowKeyDialog = { showKeyDialog = true },
+                            onShowKeyDialog = { providerId ->
+                                keyProviderId = providerId
+                                keyInput = ""
+                                showKeyDialog = true
+                            },
                             onDeleteKey = vm::deleteApiKey,
                             onRefreshModels = vm::refreshModels,
+                            onTestProvider = vm::testProviderConnection,
                             onUpdate = vm::updateSettings,
+                            onUpdateProvider = vm::updateProviderConfig,
+                            onMoveProvider = vm::moveProvider,
                             onClearHistory = vm::clearHistory,
                             onPreviewVoice = {
                                 val options = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, state.settings.speechVolume) }
@@ -190,7 +202,7 @@ class MainActivity : ComponentActivity() {
                         "diagnostics" -> DiagnosticsScreen(
                             state = state,
                             onBack = { screen = "assistant" },
-                            onTestConnection = vm::testGeminiConnection,
+                            onTestProvider = vm::testProviderConnection,
                             onCopy = {
                                 val report = buildDiagnosticsReport(state)
                                 getSystemService(ClipboardManager::class.java)
@@ -226,7 +238,7 @@ class MainActivity : ComponentActivity() {
                     if (showKeyDialog) {
                         AlertDialog(
                             onDismissRequest = { showKeyDialog = false },
-                            title = { Text("Gemini API key") },
+                            title = { Text("${AiProvider.fromId(keyProviderId)?.label ?: "Provider"} API key") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text("Stored encrypted with Android Keystore. Never included in logs.")
@@ -244,11 +256,11 @@ class MainActivity : ComponentActivity() {
                             confirmButton = {
                                 TextButton(onClick = {
                                     if (keyInput.isNotBlank()) {
-                                        vm.saveApiKey(keyInput)
+                                        vm.saveApiKey(keyProviderId, keyInput)
                                         keyInput = ""
                                         showKeyDialog = false
                                     }
-                                }) { Text("Validate & save") }
+                                }) { Text("Save securely") }
                             },
                             dismissButton = { TextButton(onClick = { showKeyDialog = false }) { Text("Cancel") } },
                         )
@@ -315,12 +327,16 @@ class MainActivity : ComponentActivity() {
         "Application: ${packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"}",
         "Microphone permission: ${if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) "granted" else "not granted"}",
         "Preferred model: ${state.settings.model.ifBlank { "none" }}",
-        "Active model: ${state.activeModel ?: state.settings.model.ifBlank { "none" }}",
+        "Active provider: ${state.activeProviderId?.let(AiProvider::fromId)?.label ?: "none"}",
+        "Active model: ${state.activeModel ?: "none"}",
         "Requested model: ${state.requestedModel ?: "none yet"}",
+        "Providers: ${state.settings.providers.joinToString { config ->
+            "${AiProvider.fromId(config.providerId)?.label ?: config.providerId} enabled=${config.enabled} freeOnly=${config.freeOnly} keySaved=${state.providerKeys[config.providerId] == true}"
+        }}",
         "Automatic model fallback: ${state.settings.automaticModelFallback}",
         "Fallback attempts: ${state.fallbackAttempts}",
         "Fallback cooldown remaining: ${state.fallbackCooldownUntilMillis?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) } ?: 0L} ms",
-        "API endpoint: ${state.requestEndpoint}",
+        "API endpoint: ${sanitizedEndpoint(state.requestEndpoint)}",
         "HTTP status: ${state.httpStatusCode?.toString() ?: "not available"}",
         "Fallback trigger HTTP status: ${state.fallbackTriggerHttpStatusCode?.toString() ?: "not applicable"}",
         "Request duration: ${state.requestDurationMillis?.let { "$it ms" } ?: "not available"}",
@@ -388,8 +404,28 @@ private fun AssistantScreen(
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(statusLabel(state.status), color = Muted, fontSize = 12.sp)
-                Text("Preferred: ${state.settings.model.ifBlank { "No model selected" }}", color = Muted, fontSize = 10.sp)
-                Text("Active: ${state.activeModel ?: state.settings.model.ifBlank { "No model selected" }}", color = Muted, fontSize = 10.sp)
+                val primaryConfig = state.settings.providers.firstOrNull { it.enabled }
+                val primaryProvider = primaryConfig?.providerId?.let(AiProvider::fromId)
+                val primaryModel = if (primaryProvider == AiProvider.GEMINI) {
+                    state.settings.model.ifBlank { primaryConfig?.model.orEmpty() }
+                } else {
+                    primaryConfig?.model.orEmpty()
+                }
+                Text(
+                    "Primary: ${primaryProvider?.label ?: "None"} · ${primaryModel.ifBlank { "Auto model" }}",
+                    color = Muted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val activeProvider = state.activeProviderId?.let(AiProvider::fromId)?.label
+                Text(
+                    "Active: ${activeProvider ?: "No provider"} · ${state.activeModel ?: "No model"}",
+                    color = Muted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (state.status == ConversationState.RECONNECTING) {
                     Text(state.lastRequestStatus, color = Cyan, fontSize = 11.sp)
                 }
@@ -411,7 +447,7 @@ private fun AssistantScreen(
                 Text("STOP JARVIS", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             }
         }
-        Text("ANDROID SPEECH RECOGNITION  ·  GEMINI TEXT  ·  ANDROID TTS", color = Muted, fontSize = 9.sp, textAlign = TextAlign.Center)
+        Text("ANDROID SPEECH RECOGNITION  ·  MULTI-PROVIDER AI  ·  ANDROID TTS", color = Muted, fontSize = 9.sp, textAlign = TextAlign.Center)
         if (!carMode) {
             Spacer(Modifier.height(16.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -458,7 +494,7 @@ private fun AssistantScreen(
         Spacer(Modifier.height(10.dp))
         if (state.transcript.isEmpty()) {
             Text(
-                if (state.hasApiKey) "Ready when you are." else "Add a Gemini API key in Settings to begin.",
+                if (state.providerKeys.values.any { it }) "Ready when you are." else "Add an AI provider key in Settings to begin.",
                 color = Muted,
                 modifier = Modifier.padding(vertical = 12.dp),
                 textAlign = TextAlign.Center,
@@ -538,10 +574,13 @@ private fun SettingsScreen(
     state: JarvisUiState,
     voices: List<String>,
     onBack: () -> Unit,
-    onShowKeyDialog: () -> Unit,
-    onDeleteKey: () -> Unit,
-    onRefreshModels: () -> Unit,
+    onShowKeyDialog: (String) -> Unit,
+    onDeleteKey: (String) -> Unit,
+    onRefreshModels: (String) -> Unit,
+    onTestProvider: (String) -> Unit,
     onUpdate: ((AssistantSettings) -> AssistantSettings) -> Unit,
+    onUpdateProvider: (String, (ProviderConfig) -> ProviderConfig) -> Unit,
+    onMoveProvider: (String, Int) -> Unit,
     onClearHistory: () -> Unit,
     onPreviewVoice: () -> Unit,
 ) {
@@ -560,32 +599,100 @@ private fun SettingsScreen(
             modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 12.dp),
         ) {
             item {
-                SettingsCard("GEMINI API") {
-                    Text(if (state.hasApiKey) "Key stored securely on this device" else "No API key saved", color = Muted)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        OutlinedButton(onClick = onShowKeyDialog) { Text(if (state.hasApiKey) "REPLACE KEY" else "ADD KEY") }
-                        if (state.hasApiKey) TextButton(onClick = onDeleteKey) { Text("DELETE", color = Color(0xFFFF7185)) }
-                        TextButton(onClick = onRefreshModels) { Text("REFRESH MODELS") }
-                    }
-                    Text("Gemini API requests transmit your prompts and conversation context to Google.", color = Muted, fontSize = 12.sp)
-                }
-            }
-            item {
-                SettingsCard("MODEL · DYNAMIC DISCOVERY") {
-                    Text("Preferred primary: ${state.settings.model.ifBlank { "Not selected" }}", color = Color.White, fontSize = 13.sp)
-                    Text("Currently active: ${state.activeModel ?: state.settings.model.ifBlank { "Not selected" }}", color = Muted, fontSize = 12.sp)
-                    ToggleRow("Automatic Model Fallback", state.settings.automaticModelFallback) {
+                SettingsCard("AI PROVIDERS · PRIORITY FAILOVER") {
+                    ToggleRow("Automatic Provider Failover", state.settings.automaticModelFallback) {
                         onUpdate { it.copy(automaticModelFallback = !it.automaticModelFallback) }
                     }
-                    if (state.models.isEmpty()) Text("Save a key and refresh to discover models available to it.", color = Muted)
-                    state.models.forEach { model ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(selected = model == state.settings.model, onClick = { onUpdate { s -> s.copy(model = model) } })
-                            Text(model, color = Color.White, fontSize = 13.sp)
+                    Text(
+                        "Move a provider to set its priority. Groq is the recommended primary; Gemini 3.8 Flash is the backup. Failover is bounded and keeps one final reply in conversation history.",
+                        color = Muted,
+                        fontSize = 12.sp,
+                    )
+                    state.settings.providers.forEachIndexed { index, config ->
+                        val provider = AiProvider.fromId(config.providerId) ?: return@forEachIndexed
+                        Column(
+                            Modifier.fillMaxWidth().background(Color(0xFF08111D), RoundedCornerShape(10.dp)).padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "${index + 1}. ${provider.label}${if (index == 0) " · PRIMARY" else ""}",
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        if (state.providerKeys[provider.id] == true) "API key encrypted on this device"
+                                        else "API key not configured",
+                                        color = Muted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                TextButton(onClick = { onMoveProvider(provider.id, -1) }, enabled = index > 0) {
+                                    Text("↑", color = Cyan)
+                                }
+                                TextButton(
+                                    onClick = { onMoveProvider(provider.id, 1) },
+                                    enabled = index < state.settings.providers.lastIndex,
+                                ) { Text("↓", color = Cyan) }
+                            }
+                            ToggleRow("Enable ${provider.label}", config.enabled) {
+                                onUpdateProvider(provider.id) { it.copy(enabled = !it.enabled) }
+                            }
+                            ToggleRow("Free Only", config.freeOnly) {
+                                onUpdateProvider(provider.id) { it.copy(freeOnly = !it.freeOnly) }
+                            }
+                            if (provider == AiProvider.CUSTOM) {
+                                Text("HTTPS OpenAI-compatible base URL", color = Color.White, fontSize = 12.sp)
+                                BasicTextField(
+                                    value = config.endpoint,
+                                    onValueChange = { value ->
+                                        onUpdateProvider(provider.id) { it.copy(endpoint = value.take(300)) }
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(8.dp)).padding(10.dp),
+                                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                    decorationBox = { inner ->
+                                        if (config.endpoint.isEmpty()) Text("https://your-provider.example/v1", color = Muted)
+                                        inner()
+                                    },
+                                )
+                            }
+                            ModelPicker(
+                                models = state.providerModels[provider.id].orEmpty(),
+                                selected = if (provider == AiProvider.GEMINI) state.settings.model else config.model,
+                                onSelect = { model -> onUpdateProvider(provider.id) { it.copy(model = model) } },
+                            )
+                            Text(
+                                state.providerDiagnostics[provider.id] ?: "Model list not refreshed",
+                                color = Muted,
+                                fontSize = 11.sp,
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                OutlinedButton(onClick = { onShowKeyDialog(provider.id) }) {
+                                    Text(if (state.providerKeys[provider.id] == true) "REPLACE KEY" else "ADD KEY")
+                                }
+                                if (state.providerKeys[provider.id] == true) {
+                                    TextButton(onClick = { onDeleteKey(provider.id) }) {
+                                        Text("DELETE KEY", color = Color(0xFFFF7185))
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { onRefreshModels(provider.id) },
+                                    enabled = state.providerKeys[provider.id] == true,
+                                ) { Text("DISCOVER MODELS") }
+                                TextButton(
+                                    onClick = { onTestProvider(provider.id) },
+                                    enabled = state.providerKeys[provider.id] == true &&
+                                        state.status !in setOf(ConversationState.PROCESSING, ConversationState.RECONNECTING),
+                                ) { Text("TEST") }
+                            }
+                            Text("Keys are sent only to this provider. ${provider.label} receives prompts and conversation context when selected or used during failover.", color = Muted, fontSize = 10.sp)
                         }
                     }
                     Text(
-                        "Gemini 3.8 Flash stays preferred. When it is overloaded, JARVIS can try up to three discovered, compatible Gemini Flash backups and return to the preferred model after 15 minutes.",
+                        "Free Only admits models only when the provider explicitly reports zero input and output pricing (or provides a :free model). Unknown pricing is treated as paid. Groq's recommended openai/gpt-oss-120b is paid in its current catalog, so Free Only will not select it.",
                         color = Muted,
                         fontSize = 11.sp,
                     )
@@ -685,6 +792,37 @@ private fun SettingsCard(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun ModelPicker(
+    models: List<ProviderModel>,
+    selected: String,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }, enabled = models.isNotEmpty()) {
+            Text(selected.ifBlank { if (models.isEmpty()) "DISCOVER MODELS FIRST" else "SELECT MODEL" }, maxLines = 1)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            models.forEach { model ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            model.id + if (model.free) " · FREE" else "",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    onClick = {
+                        onSelect(model.id)
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingSlider(title: String, value: Float, range: ClosedFloatingPointRange<Float>, display: (Float) -> String, onChange: (Float) -> Unit) {
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -761,7 +899,7 @@ private fun InstructionsEditor(value: String, onChange: (String) -> Unit) {
 private fun DiagnosticsScreen(
     state: JarvisUiState,
     onBack: () -> Unit,
-    onTestConnection: () -> Unit,
+    onTestProvider: (String) -> Unit,
     onCopy: () -> Unit,
     onExport: () -> Unit,
 ) {
@@ -795,14 +933,15 @@ private fun DiagnosticsScreen(
             "Bluetooth / car microphone" to if (inputDevices.any { "bluetooth" in it.lowercase() }) "Bluetooth input device is visible; actual speech route is system-controlled" else "No Bluetooth input reported; phone microphone fallback is available",
             "Foreground voice session" to "Service declared; active only during an in-app voice capture",
             "Assistant role" to "Not requested",
-            "Gemini connection" to state.lastRequestStatus,
-            "Preferred model" to state.settings.model.ifBlank { "None selected" },
-            "Active model" to (state.activeModel ?: state.settings.model.ifBlank { "None selected" }),
+            "Provider connection" to state.lastRequestStatus,
+            "Primary provider" to (state.settings.providers.firstOrNull { it.enabled }?.providerId?.let(AiProvider::fromId)?.label ?: "None enabled"),
+            "Active provider" to (state.activeProviderId?.let(AiProvider::fromId)?.label ?: "None selected"),
+            "Active model" to (state.activeModel ?: "None selected"),
             "Actually requested model" to (state.requestedModel ?: "No request sent"),
             "Automatic model fallback" to if (state.settings.automaticModelFallback) "Enabled" else "Disabled",
             "Fallback attempts" to state.fallbackAttempts.toString(),
             "Fallback cooldown remaining" to "${state.fallbackCooldownUntilMillis?.let { (it - System.currentTimeMillis()).coerceAtLeast(0L) } ?: 0L} ms",
-            "API endpoint" to state.requestEndpoint,
+            "API endpoint" to sanitizedEndpoint(state.requestEndpoint),
             "HTTP status" to (state.httpStatusCode?.toString() ?: "Not available"),
             "Fallback trigger HTTP status" to (state.fallbackTriggerHttpStatusCode?.toString() ?: "Not applicable"),
             "Request duration" to (state.requestDurationMillis?.let { "$it ms" } ?: "Not available"),
@@ -823,16 +962,31 @@ private fun DiagnosticsScreen(
                     }
                 }
             }
+            items(state.settings.providers) { config ->
+                val provider = AiProvider.fromId(config.providerId) ?: return@items
+                Card(Modifier.fillMaxWidth().padding(vertical = 4.dp), colors = CardDefaults.cardColors(containerColor = Panel)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(provider.label, color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Enabled: ${config.enabled} · Free Only: ${config.freeOnly} · Key: ${state.providerKeys[provider.id] == true}",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            state.providerDiagnostics[provider.id] ?: "Not tested",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                        )
+                        OutlinedButton(
+                            onClick = { onTestProvider(provider.id) },
+                            enabled = state.providerKeys[provider.id] == true &&
+                                state.status !in setOf(ConversationState.PROCESSING, ConversationState.RECONNECTING),
+                        ) { Text("TEST ${provider.label.uppercase()}") }
+                    }
+                }
+            }
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onTestConnection,
-                        enabled = state.settings.model.isNotBlank() &&
-                            state.status !in setOf(ConversationState.PROCESSING, ConversationState.RECONNECTING),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("TEST GEMINI CONNECTION", maxLines = 1, softWrap = false)
-                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onCopy) { Text("COPY DIAGNOSTICS", maxLines = 1, softWrap = false) }
                         OutlinedButton(onClick = onExport) { Text("EXPORT", maxLines = 1, softWrap = false) }
@@ -863,6 +1017,13 @@ private fun deviceLabel(device: AudioDeviceInfo): String {
     }
     return "$type (${device.productName})"
 }
+
+private fun sanitizedEndpoint(value: String): String = runCatching {
+    val uri = URI(value)
+    val host = uri.host ?: return@runCatching "not available"
+    val port = if (uri.port >= 0) ":${uri.port}" else ""
+    "${uri.scheme}://$host$port/…"
+}.getOrDefault("not available")
 
 private fun statusLabel(status: ConversationState): String = when (status) {
     ConversationState.DISCONNECTED -> "DISCONNECTED"
