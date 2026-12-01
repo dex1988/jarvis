@@ -123,7 +123,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val key = apiKeyStore.read() ?: error("Add your Gemini API key in Settings.")
                 val model = mutableState.value.settings.model
-                val response = gemini.generate(key, model, mutableState.value.settings, conversation.toList(), prompt)
+                val availableModels = mutableState.value.models.ifEmpty {
+                    gemini.listModels(key).also { models ->
+                        mutableState.update { it.copy(models = models) }
+                    }
+                }
+                val generation = gemini.generateWithFallback(
+                    key,
+                    model,
+                    availableModels.filterNot { it.removePrefix("models/") == model.removePrefix("models/") },
+                    mutableState.value.settings,
+                    conversation.toList(),
+                    prompt,
+                )
+                val response = generation.text
+                if (generation.model != model.removePrefix("models/")) {
+                    updateSettings { it.copy(model = generation.model) }
+                }
                 conversation += ChatTurn("user", prompt)
                 conversation += ChatTurn("model", response)
                 if (conversation.size > 24) conversation = conversation.takeLast(24).toMutableList()
@@ -134,7 +150,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         transcript = it.transcript + TranscriptItem("assistant", response),
                         status = ConversationState.SPEAKING,
-                        lastRequestStatus = "Connected · $model · text generation",
+                        lastRequestStatus = if (generation.model == model.removePrefix("models/")) {
+                            "Connected · ${generation.model} · text generation"
+                        } else {
+                            "Connected · ${generation.model} · switched after high demand"
+                        },
                     )
                 }
             } catch (error: CancellationException) {

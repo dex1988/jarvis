@@ -79,6 +79,37 @@ class GeminiApiTest {
     }
 
     @Test
+    fun switchesModelsWhenSelectedModelIsOverloaded() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().setResponseCode(503)
+                .setBody("""{"error":{"message":"The model is experiencing high demand"}}"""),
+        )
+        server.enqueue(
+            MockResponse().setBody("""{"candidates":[{"content":{"parts":[{"text":"Ready."}]}}]}"""),
+        )
+        server.start()
+        try {
+            val api = GeminiApi(OkHttpClient(), server.url("v1beta").toString().removeSuffix("/"))
+            val result = api.generateWithFallback(
+                "test-key",
+                "gemini-3.8-flash",
+                listOf("gemini-2.5-flash"),
+                AssistantSettings(),
+                emptyList(),
+                "Hello",
+            )
+
+            assertEquals("gemini-2.5-flash", result.model)
+            assertEquals("Ready.", result.text)
+            assertTrue(server.takeRequest().path!!.contains("gemini-3.8-flash:generateContent"))
+            assertTrue(server.takeRequest().path!!.contains("gemini-2.5-flash:generateContent"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun mapsInvalidCredentialErrors() = runBlocking {
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"message":"API key invalid"}}"""))

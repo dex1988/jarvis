@@ -489,7 +489,7 @@ private fun SettingsScreen(
                             Text(model, color = Color.White, fontSize = 13.sp)
                         }
                     }
-                    Text("Availability and quota are controlled by Google for your key. JARVIS does not enable paid billing.", color = Muted, fontSize = 11.sp)
+                    Text("If a model is overloaded, JARVIS tries other discovered text models and remembers one that works. Availability and quota are controlled by Google for your key; JARVIS does not enable paid billing.", color = Muted, fontSize = 11.sp)
                 }
             }
             item {

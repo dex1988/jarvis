@@ -18,6 +18,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 data class ChatTurn(val role: String, val text: String)
+data class GeminiGeneration(val model: String, val text: String)
 
 class GeminiApi(
     private val http: OkHttpClient = OkHttpClient.Builder()
@@ -74,6 +75,32 @@ class GeminiApi(
         return text.ifBlank { throw GeminiException("Gemini returned no text. Try again or select another model.") }
     }
 
+    suspend fun generateWithFallback(
+        apiKey: String,
+        model: String,
+        fallbackModels: List<String>,
+        settings: AssistantSettings,
+        history: List<ChatTurn>,
+        userText: String,
+    ): GeminiGeneration {
+        val candidates = (listOf(model) + fallbackModels)
+            .map { it.removePrefix("models/") }
+            .distinct()
+        var overload: GeminiException? = null
+        candidates.forEachIndexed { index, candidate ->
+            try {
+                return GeminiGeneration(
+                    model = candidate,
+                    text = generate(apiKey, candidate, settings, history, userText),
+                )
+            } catch (error: GeminiException) {
+                if (error.statusCode != 503 || index == candidates.lastIndex) throw error
+                overload = error
+            }
+        }
+        throw overload ?: GeminiException("Choose a model discovered for this API key first.")
+    }
+
     private suspend fun execute(request: Request): HttpResult = suspendCancellableCoroutine { continuation ->
         val call = http.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
@@ -113,10 +140,11 @@ class GeminiApi(
             400, 401, 403 -> "Gemini rejected the API key or request. Check the key and selected model."
             404 -> "That model is unavailable for this API key. Refresh the model list."
             429 -> "Gemini quota limit reached. Check the API key's current free-tier quota and retry later."
+            503 -> "This Gemini model is temporarily unavailable or experiencing high demand. Try another model or retry."
             in 500..599 -> "Gemini is temporarily unavailable. Please try again."
             else -> "Gemini request failed (HTTP $status)."
         }
-        return GeminiException(if (detail.isBlank()) message else "$message $detail")
+        return GeminiException(if (detail.isBlank()) message else "$message $detail", statusCode = status)
     }
 
     companion object {
@@ -124,4 +152,8 @@ class GeminiApi(
     }
 }
 
-class GeminiException(message: String, cause: Throwable? = null) : IOException(message, cause)
+class GeminiException(
+    message: String,
+    cause: Throwable? = null,
+    val statusCode: Int? = null,
+) : IOException(message, cause)
