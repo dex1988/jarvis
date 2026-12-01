@@ -15,11 +15,12 @@ class SettingsRepositoryTest {
     fun settingsAndOptionalConversationPersist() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val repository = SettingsRepository(context)
-        repository.update { it.copy(humor = 72f, language = "nb-NO", saveHistory = true) }
+        repository.update { it.copy(humor = 72f, language = "nb-NO", model = "gemini-3.8-flash", saveHistory = true) }
         repository.saveConversation(listOf("user" to "Hello", "model" to "Hei"))
 
         assertEquals(72f, repository.settings.first().humor)
         assertEquals("nb-NO", repository.settings.first().language)
+        assertEquals("gemini-3.8-flash", repository.settings.first().model)
         assertEquals(listOf("user" to "Hello", "model" to "Hei"), repository.loadConversation())
 
         repository.clearConversation()

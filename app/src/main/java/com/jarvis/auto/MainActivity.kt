@@ -1,6 +1,8 @@
 package com.jarvis.auto
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
@@ -26,14 +28,19 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -45,11 +52,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -74,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -157,7 +165,10 @@ class MainActivity : ComponentActivity() {
             }
 
             JarvisTheme {
-                Surface(modifier = Modifier.fillMaxSize(), color = Navy) {
+                Surface(
+                    modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(),
+                    color = Navy,
+                ) {
                     when (screen) {
                         "settings" -> SettingsScreen(
                             state = state,
@@ -176,16 +187,14 @@ class MainActivity : ComponentActivity() {
                         "diagnostics" -> DiagnosticsScreen(
                             state = state,
                             onBack = { screen = "assistant" },
+                            onTestConnection = vm::testGeminiConnection,
+                            onCopy = {
+                                val report = buildDiagnosticsReport(state)
+                                getSystemService(ClipboardManager::class.java)
+                                    .setPrimaryClip(ClipData.newPlainText("JARVIS diagnostics", report))
+                            },
                             onExport = {
-                                val report = listOf(
-                                    "JARVIS sanitized diagnostics",
-                                    "Android: API ${Build.VERSION.SDK_INT} · ${Build.VERSION.RELEASE}",
-                                    "Application: ${packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"}",
-                                    "Microphone permission: ${if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) "granted" else "not granted"}",
-                                    "Selected model: ${state.settings.model.ifBlank { "none" }}",
-                                    "Voice engine: Android SpeechRecognizer + Android TextToSpeech",
-                                    "Android Auto: no projection category declared",
-                                ).joinToString("\n")
+                                val report = buildDiagnosticsReport(state)
                                 val share = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_SUBJECT, "JARVIS diagnostics")
@@ -296,6 +305,23 @@ class MainActivity : ComponentActivity() {
         tts?.shutdown()
         super.onDestroy()
     }
+
+    private fun buildDiagnosticsReport(state: JarvisUiState): String = listOf(
+        "JARVIS sanitized diagnostics",
+        "Android: API ${Build.VERSION.SDK_INT} · ${Build.VERSION.RELEASE}",
+        "Application: ${packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"}",
+        "Microphone permission: ${if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) "granted" else "not granted"}",
+        "Selected model: ${state.settings.model.ifBlank { "none" }}",
+        "Requested model: ${state.requestedModel ?: "none yet"}",
+        "API endpoint: ${state.requestEndpoint}",
+        "HTTP status: ${state.httpStatusCode?.toString() ?: "not available"}",
+        "Request duration: ${state.requestDurationMillis?.let { "$it ms" } ?: "not available"}",
+        "Timeouts: connect ${com.jarvis.auto.gemini.GeminiApi.CONNECT_TIMEOUT_SECONDS}s · read ${com.jarvis.auto.gemini.GeminiApi.READ_TIMEOUT_SECONDS}s · no shorter call timeout",
+        "Sanitized error: ${state.sanitizedErrorResponse ?: "none"}",
+        "Last status: ${state.lastRequestStatus}",
+        "Voice engine: Android SpeechRecognizer + Android TextToSpeech",
+        "Android Auto: no projection category declared",
+    ).joinToString("\n")
 }
 
 @Composable
@@ -330,13 +356,22 @@ private fun AssistantScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Column {
-                Text("J A R V I S", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                Text("INDEPENDENT VOICE ASSISTANT", color = Muted, fontSize = 10.sp, letterSpacing = 1.4.sp)
+            Column(Modifier.weight(1f)) {
+                Text("J A R V I S", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(
+                    "INDEPENDENT VOICE ASSISTANT",
+                    color = Muted,
+                    fontSize = 10.sp,
+                    letterSpacing = 1.1.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
-            Row {
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 TextButton(onClick = onToggleCarMode) { Text(if (carMode) "CAR MODE ON" else "CAR MODE", color = Cyan) }
-                if (!carMode) TextButton(onClick = onSettings) { Text("SETTINGS", color = Cyan) }
+                if (!carMode) TextButton(onClick = onSettings) {
+                    Text("SETTINGS", color = Cyan, maxLines = 1, softWrap = false)
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -345,10 +380,21 @@ private fun AssistantScreen(
             Spacer(Modifier.width(8.dp))
             Text(statusLabel(state.status), color = Muted, fontSize = 12.sp)
             Spacer(Modifier.width(12.dp))
-            Text(state.settings.model.ifBlank { "No model selected" }, color = Muted, fontSize = 11.sp)
+            Text(
+                state.settings.model.ifBlank { "No model selected" },
+                color = Muted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         Spacer(Modifier.height(if (carMode) 12.dp else 22.dp))
-        AiCore(state.status, onListen, carMode, state.status != ConversationState.PROCESSING)
+        AiCore(
+            state.status,
+            onListen,
+            carMode,
+            state.status !in setOf(ConversationState.PROCESSING, ConversationState.RECONNECTING),
+        )
         if (carMode) {
             Button(
                 onClick = onStop,
@@ -361,16 +407,22 @@ private fun AssistantScreen(
         Text("ANDROID SPEECH RECOGNITION  ·  GEMINI TEXT  ·  ANDROID TTS", color = Muted, fontSize = 9.sp, textAlign = TextAlign.Center)
         if (!carMode) {
             Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = onListen, enabled = state.status != ConversationState.PROCESSING) { Text("MICROPHONE") }
-                Button(onClick = onStop, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF263747))) { Text("STOP") }
-                TextButton(onClick = onDiagnostics) { Text("DIAGNOSTICS") }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                OutlinedButton(
+                    onClick = onListen,
+                    enabled = state.status !in setOf(ConversationState.PROCESSING, ConversationState.RECONNECTING),
+                ) { Text("MICROPHONE", maxLines = 1, softWrap = false) }
+                Button(onClick = onStop, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF263747))) {
+                    Text("STOP", maxLines = 1, softWrap = false)
+                }
+                TextButton(onClick = onDiagnostics) { Text("DIAGNOSTICS", maxLines = 1, softWrap = false) }
             }
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 BasicTextField(
                     value = typedText,
                     onValueChange = { typedText = it },
+                    singleLine = true,
                     modifier = Modifier.weight(1f).background(Panel, RoundedCornerShape(18.dp)).padding(14.dp),
                     textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
                     decorationBox = { inner ->
@@ -378,7 +430,9 @@ private fun AssistantScreen(
                         inner()
                     },
                 )
-                TextButton(onClick = { if (typedText.isNotBlank()) { onSend(typedText); typedText = "" } }) { Text("SEND", color = Cyan) }
+                TextButton(onClick = { if (typedText.isNotBlank()) { onSend(typedText); typedText = "" } }) {
+                    Text("SEND", color = Cyan, maxLines = 1, softWrap = false)
+                }
             }
         }
         if (state.error != null) {
@@ -399,6 +453,20 @@ private fun AssistantScreen(
             )
         } else {
             LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), reverseLayout = true, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.streamingResponse?.takeIf(String::isNotEmpty)?.let { response ->
+                    item {
+                        Card(
+                            Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF102634)),
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Text("JARVIS · STREAMING", color = Cyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.height(4.dp))
+                                Text(response, color = Color.White, fontSize = if (carMode) 18.sp else 15.sp)
+                            }
+                        }
+                    }
+                }
                 items(state.transcript.asReversed()) { item ->
                     Card(
                         Modifier.fillMaxWidth(),
@@ -465,14 +533,24 @@ private fun SettingsScreen(
     onClearHistory: () -> Unit,
     onPreviewVoice: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().background(Navy).padding(18.dp)) {
+    Column(Modifier.fillMaxSize().background(Navy).padding(horizontal = 18.dp)) {
         TextButton(onClick = onBack) { Text("←  BACK", color = Cyan) }
-        Text("Settings", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 12.dp)) {
+        Text(
+            "Settings",
+            color = Color.White,
+            fontSize = 28.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+        )
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 12.dp),
+        ) {
             item {
                 SettingsCard("GEMINI API") {
                     Text(if (state.hasApiKey) "Key stored securely on this device" else "No API key saved", color = Muted)
-                    Row {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         OutlinedButton(onClick = onShowKeyDialog) { Text(if (state.hasApiKey) "REPLACE KEY" else "ADD KEY") }
                         if (state.hasApiKey) TextButton(onClick = onDeleteKey) { Text("DELETE", color = Color(0xFFFF7185)) }
                         TextButton(onClick = onRefreshModels) { Text("REFRESH MODELS") }
@@ -485,11 +563,15 @@ private fun SettingsScreen(
                     if (state.models.isEmpty()) Text("Save a key and refresh to discover models available to it.", color = Muted)
                     state.models.forEach { model ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = model == state.settings.model, onCheckedChange = { if (it) onUpdate { s -> s.copy(model = model) } })
-                            Text(model, color = Color.White, fontSize = 13.sp)
+                            RadioButton(selected = model == state.settings.model, onClick = { onUpdate { s -> s.copy(model = model) } })
+                            Text(model, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    Text("If a model is overloaded, JARVIS tries other discovered text models and remembers one that works. Availability and quota are controlled by Google for your key; JARVIS does not enable paid billing.", color = Muted, fontSize = 11.sp)
+                    Text(
+                        "Requests always use the selected model. If it is unavailable or overloaded, JARVIS reports the error without switching models.",
+                        color = Muted,
+                        fontSize = 11.sp,
+                    )
                 }
             }
             item {
@@ -659,7 +741,13 @@ private fun InstructionsEditor(value: String, onChange: (String) -> Unit) {
 }
 
 @Composable
-private fun DiagnosticsScreen(state: JarvisUiState, onBack: () -> Unit, onExport: () -> Unit) {
+private fun DiagnosticsScreen(
+    state: JarvisUiState,
+    onBack: () -> Unit,
+    onTestConnection: () -> Unit,
+    onCopy: () -> Unit,
+    onExport: () -> Unit,
+) {
     val context = LocalContext.current
     val micAllowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     val audioManager = context.getSystemService(AudioManager::class.java)
@@ -670,11 +758,17 @@ private fun DiagnosticsScreen(state: JarvisUiState, onBack: () -> Unit, onExport
     } else {
         "System-selected route (API < 31)"
     }
-    Column(Modifier.fillMaxSize().background(Navy).padding(20.dp)) {
+    Column(Modifier.fillMaxSize().background(Navy).padding(horizontal = 20.dp)) {
         TextButton(onClick = onBack) { Text("←  BACK", color = Cyan) }
-        Text("Diagnostics", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(12.dp))
-        listOf(
+        Text(
+            "Diagnostics",
+            color = Color.White,
+            fontSize = 28.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+        )
+        val diagnostics = listOf(
             "Android" to "API ${Build.VERSION.SDK_INT} · ${Build.VERSION.RELEASE}",
             "App version" to "0.1.0 (debug build)",
             "Microphone permission" to if (micAllowed) "Granted" else "Not granted",
@@ -685,11 +779,21 @@ private fun DiagnosticsScreen(state: JarvisUiState, onBack: () -> Unit, onExport
             "Foreground voice session" to "Service declared; active only during an in-app voice capture",
             "Assistant role" to "Not requested",
             "Gemini connection" to state.lastRequestStatus,
-            "Model" to state.settings.model.ifBlank { "None selected" },
+            "Selected model" to state.settings.model.ifBlank { "None selected" },
+            "Actually requested model" to (state.requestedModel ?: "No request sent"),
+            "API endpoint" to state.requestEndpoint,
+            "HTTP status" to (state.httpStatusCode?.toString() ?: "Not available"),
+            "Request duration" to (state.requestDurationMillis?.let { "$it ms" } ?: "Not available"),
+            "Timeout configuration" to "Connect ${com.jarvis.auto.gemini.GeminiApi.CONNECT_TIMEOUT_SECONDS}s · read ${com.jarvis.auto.gemini.GeminiApi.READ_TIMEOUT_SECONDS}s · no shorter outer timeout",
+            "Sanitized error response" to (state.sanitizedErrorResponse ?: "None"),
             "Voice engine" to "Android SpeechRecognizer + Android TextToSpeech (Gemini Live inactive)",
             "Android Auto" to "No projection app category declared; standalone car mode is available",
         )
-            .forEach { (label, detail) ->
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 12.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items(diagnostics) { (label, detail) ->
                 Card(Modifier.fillMaxWidth().padding(vertical = 4.dp), colors = CardDefaults.cardColors(containerColor = Panel)) {
                     Column(Modifier.padding(12.dp)) {
                         Text(label, color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -697,10 +801,29 @@ private fun DiagnosticsScreen(state: JarvisUiState, onBack: () -> Unit, onExport
                     }
                 }
             }
-        OutlinedButton(onClick = onExport, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            Text("EXPORT SANITIZED DIAGNOSTICS")
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onTestConnection,
+                        enabled = state.settings.model.isNotBlank() &&
+                            state.status !in setOf(ConversationState.PROCESSING, ConversationState.RECONNECTING),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("TEST GEMINI CONNECTION", maxLines = 1, softWrap = false)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onCopy) { Text("COPY DIAGNOSTICS", maxLines = 1, softWrap = false) }
+                        OutlinedButton(onClick = onExport) { Text("EXPORT", maxLines = 1, softWrap = false) }
+                    }
+                    Text(
+                        "Diagnostics exclude API credentials and conversation content.",
+                        color = Muted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 16.dp),
+                    )
+                }
+            }
         }
-        Text("Export includes only app/device basics and selected model; it excludes credentials and conversation content.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
     }
 }
 

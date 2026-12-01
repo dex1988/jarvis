@@ -7,9 +7,11 @@ import com.jarvis.auto.data.AssistantSettings
 import com.jarvis.auto.data.SettingsRepository
 import com.jarvis.auto.gemini.ChatTurn
 import com.jarvis.auto.gemini.GeminiApi
+import com.jarvis.auto.gemini.GeminiException
 import com.jarvis.auto.security.ApiKeyStore
 import com.jarvis.auto.voice.ConversationState
 import com.jarvis.auto.voice.transitionTo
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +30,12 @@ data class JarvisUiState(
     val hasApiKey: Boolean = false,
     val error: String? = null,
     val lastRequestStatus: String = "Not connected",
+    val streamingResponse: String? = null,
+    val requestedModel: String? = null,
+    val requestEndpoint: String = GeminiApi.DEFAULT_BASE_URL,
+    val httpStatusCode: Int? = null,
+    val sanitizedErrorResponse: String? = null,
+    val requestDurationMillis: Long? = null,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -101,7 +109,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val models = gemini.listModels(key)
             if (models.isEmpty()) error("This API key returned no models that support text generation.")
             val oldModel = mutableState.value.settings.model
-            if (oldModel !in models) updateSettings { it.copy(model = models.firstOrNull { name -> "flash" in name } ?: models.first()) }
+            if (oldModel !in models) {
+                val preferred = GeminiApi.preferredModel(models)
+                    ?: error("This API key returned no compatible Gemini conversation models.")
+                updateSettings { it.copy(model = preferred) }
+            }
             mutableState.update { it.copy(models = models, error = null, status = ConversationState.READY, lastRequestStatus = "Models loaded from Google") }
         } catch (error: Exception) {
             showError(error.message ?: "Could not load Gemini models.")
@@ -111,54 +123,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(text: String) {
         val prompt = text.trim()
         if (prompt.isEmpty() || requestInFlight) return
+        startRequest(prompt, addToConversation = true)
+    }
+
+    fun testGeminiConnection() {
+        if (requestInFlight) return
+        startRequest("Reply with exactly: JARVIS connection OK.", addToConversation = false, connectionTest = true)
+    }
+
+    private fun startRequest(prompt: String, addToConversation: Boolean, connectionTest: Boolean = false) {
         requestInFlight = true
+        val selectedModel = mutableState.value.settings.model
+        val startedAt = SystemClock.elapsedRealtime()
+        val endpoint = runCatching { gemini.endpointForModel(selectedModel) }.getOrDefault("Not configured")
+        mutableState.update {
+            it.copy(
+                transcript = if (addToConversation) it.transcript + TranscriptItem("user", prompt) else it.transcript,
+                status = ConversationState.PROCESSING,
+                error = null,
+                streamingResponse = null,
+                requestedModel = selectedModel.ifBlank { null },
+                requestEndpoint = endpoint,
+                httpStatusCode = null,
+                sanitizedErrorResponse = null,
+                requestDurationMillis = null,
+                lastRequestStatus = if (connectionTest) "Testing selected Gemini model…" else "Sending request…",
+            )
+        }
         requestJob = viewModelScope.launch {
-            mutableState.update {
-                it.copy(
-                    transcript = it.transcript + TranscriptItem("user", prompt),
-                    status = ConversationState.PROCESSING,
-                    error = null,
-                )
-            }
             try {
                 val key = apiKeyStore.read() ?: error("Add your Gemini API key in Settings.")
-                val model = mutableState.value.settings.model
-                val availableModels = mutableState.value.models.ifEmpty {
-                    gemini.listModels(key).also { models ->
-                        mutableState.update { it.copy(models = models) }
-                    }
-                }
-                val generation = gemini.generateWithFallback(
+                if (selectedModel.isBlank()) error("Select a Gemini text model in Settings before sending a request.")
+                val response = gemini.generateStreaming(
                     key,
-                    model,
-                    availableModels.filterNot { it.removePrefix("models/") == model.removePrefix("models/") },
+                    selectedModel,
                     mutableState.value.settings,
-                    conversation.toList(),
+                    if (addToConversation) conversation.toList() else emptyList(),
                     prompt,
+                    onText = { partial ->
+                        mutableState.update {
+                            it.copy(streamingResponse = partial, status = ConversationState.PROCESSING)
+                        }
+                    },
+                    onRetry = {
+                        mutableState.update {
+                            it.copy(
+                                streamingResponse = null,
+                                status = ConversationState.RECONNECTING,
+                                lastRequestStatus = "Network interruption · retrying selected model",
+                            )
+                        }
+                    },
+                    onHttpStatus = { status ->
+                        mutableState.update { it.copy(httpStatusCode = status) }
+                    },
                 )
-                val response = generation.text
-                if (generation.model != model.removePrefix("models/")) {
-                    updateSettings { it.copy(model = generation.model) }
-                }
-                conversation += ChatTurn("user", prompt)
-                conversation += ChatTurn("model", response)
-                if (conversation.size > 24) conversation = conversation.takeLast(24).toMutableList()
-                if (mutableState.value.settings.saveHistory) {
-                    settingsRepository.saveConversation(conversation.map { it.role to it.text })
+                if (addToConversation) {
+                    conversation += ChatTurn("user", prompt)
+                    conversation += ChatTurn("model", response)
+                    if (conversation.size > 24) conversation = conversation.takeLast(24).toMutableList()
+                    if (mutableState.value.settings.saveHistory) {
+                        settingsRepository.saveConversation(conversation.map { it.role to it.text })
+                    }
                 }
                 mutableState.update {
                     it.copy(
-                        transcript = it.transcript + TranscriptItem("assistant", response),
-                        status = ConversationState.SPEAKING,
-                        lastRequestStatus = if (generation.model == model.removePrefix("models/")) {
-                            "Connected · ${generation.model} · text generation"
+                        transcript = if (addToConversation) it.transcript + TranscriptItem("assistant", response) else it.transcript,
+                        status = if (connectionTest) ConversationState.READY else ConversationState.SPEAKING,
+                        streamingResponse = null,
+                        requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
+                        lastRequestStatus = if (connectionTest) {
+                            "Gemini connection succeeded · $selectedModel"
                         } else {
-                            "Connected · ${generation.model} · switched after high demand"
+                            "Connected · $selectedModel · streaming text generation"
                         },
                     )
                 }
             } catch (error: CancellationException) {
-                mutableState.update { it.copy(status = ConversationState.READY) }
+                mutableState.update {
+                    it.copy(
+                        status = ConversationState.READY,
+                        streamingResponse = null,
+                        requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
+                        lastRequestStatus = "Request cancelled",
+                    )
+                }
                 throw error
             } catch (error: Exception) {
                 val message = error.message ?: "The request failed. Check your connection and try again."
@@ -166,6 +215,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         status = ConversationState.ERROR,
                         error = message,
+                        streamingResponse = null,
+                        httpStatusCode = (error as? GeminiException)?.statusCode ?: it.httpStatusCode,
+                        sanitizedErrorResponse = (error as? GeminiException)?.sanitizedResponse ?: message.take(1000),
+                        requestDurationMillis = SystemClock.elapsedRealtime() - startedAt,
                         lastRequestStatus = message,
                     )
                 }
@@ -181,6 +234,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mutableState.update {
             it.copy(
                 status = if (it.status == ConversationState.PROCESSING) ConversationState.READY else it.status,
+                streamingResponse = null,
+                error = null,
+                lastRequestStatus = "Request cancelled",
             )
         }
     }
@@ -203,6 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val current = mutableState.value.settings
             val updated = transform(current)
+            mutableState.update { it.copy(settings = updated) }
             settingsRepository.update { updated }
             if (current.saveHistory && !updated.saveHistory) {
                 settingsRepository.clearConversation()
