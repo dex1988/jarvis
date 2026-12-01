@@ -18,7 +18,7 @@
 
 <p>🎤 DevFest Vancouver 2026 talk: <a href="slides/Gemini%20Live%20Agents.pdf"><strong>Gemini Live Agents slides (PDF)</strong></a> · <a href="slides/">deck folder</a></p>
 
-<p><a href="#install">Install</a> · <a href="https://github.com/dex1988/jarvis/raw/refs/heads/main/JARVIS.apk?download=1"><strong>⬇ Download Android APK</strong></a> · <a href="#how-it-works">How it works</a> · <a href="#second-brain">Second brain</a> · <a href="#models">Models</a> · <a href="#safety">Safety</a></p>
+<p><a href="#install">Install</a> · <a href="https://github.com/dex1988/jarvis/raw/refs/heads/main/JARVIS.apk?download=1"><strong>⬇ Download Android APK</strong></a> · <a href="https://github.com/dex1988/jarvis/raw/refs/heads/main/JARVIS-debug.apk?download=1"><strong>Download Android Debug APK</strong></a> · <a href="#how-it-works">How it works</a> · <a href="#second-brain">Second brain</a> · <a href="#models">Models</a> · <a href="#safety">Safety</a></p>
 
 </div>
 
@@ -26,7 +26,7 @@
 
 ### Android (standalone phone app)
 
-This repository also contains an independent Android app in [`app/`](app/). Its GitHub Actions workflow builds an installable debug APK as the **JARVIS-Android-APK** artifact. Download and sideload it using [INSTALLATION.md](INSTALLATION.md). Android Auto projection is not declared: a general-purpose assistant is not a supported projection category. See [ANDROID_AUTO.md](ANDROID_AUTO.md) for the platform research and limits.
+This repository also contains an independent Android app in [`app/`](app/). Download [JARVIS.apk](JARVIS.apk) for the standard Android APK or [JARVIS-debug.apk](JARVIS-debug.apk) for the clearly labeled debug build. The debug build is intended for testing and uses a nonpersistent debug signing key, so installing a later build may require uninstalling it first. GitHub Actions also provides the latest debug APK as the **JARVIS-Android-Debug-APK** artifact. See [INSTALLATION.md](INSTALLATION.md) for sideloading instructions. Android Auto projection is not declared: a general-purpose assistant is not a supported projection category. See [ANDROID_AUTO.md](ANDROID_AUTO.md) for the platform research and limits.
 
 The Android build uses Kotlin, Compose, Android speech services and streaming chat across Google Gemini, Groq, OpenRouter, Mistral AI, or a custom OpenAI-compatible HTTPS endpoint. Each provider has its own enabled switch, priority, model list, connection test and Android Keystore-encrypted API key. The active provider and model are shown in the assistant screen; JARVIS personality and conversation context are sent consistently across providers. Bluetooth routing, microphone input, text-to-speech and phone car mode remain Android-managed.
 

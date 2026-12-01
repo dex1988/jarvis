@@ -4,15 +4,18 @@
 
 JARVIS supports [Google Gemini](https://aistudio.google.com/apikey), [Groq](https://console.groq.com/keys), [OpenRouter](https://openrouter.ai/settings/keys), [Mistral AI](https://console.mistral.ai/api-keys), and custom OpenAI-compatible HTTPS endpoints. Create a key with your chosen provider and keep it private. Provider pricing, quotas and data-use terms differ; review them before sending private information.
 
-## Download the APK from GitHub Actions
+## Download the APK
+
+Choose the standard [JARVIS.apk](JARVIS.apk) or the explicitly labeled [JARVIS-debug.apk](JARVIS-debug.apk) from the repository. The debug build is intended for testing and uses a nonpersistent debug signing key; installing a future debug build may require uninstalling the previous one first.
+
+The latest debug build is also available as a GitHub Actions artifact:
 
 1. Open the repository on GitHub and select **Actions**.
 2. Choose **Build JARVIS Android APK** and open the latest successful run on `main` (or start it with **Run workflow**).
-3. Under **Artifacts**, download **JARVIS-Android-APK**. The download is a ZIP file.
-4. On the phone, extract the ZIP using My Files. It contains `app-debug.apk`.
-5. Tap the APK. If prompted, allow My Files or the browser to install unknown apps, then confirm **Install**.
+3. Under **Artifacts**, download **JARVIS-Android-Debug-APK**. The download is a ZIP file.
+4. On the phone, extract the ZIP using My Files. It contains `JARVIS-debug.apk`.
 
-The workflow builds an Android debug APK; no Android Studio installation is required on the phone. A GitHub account may be needed to download private-repository artifacts.
+Tap the APK to install it. If prompted, allow My Files or the browser to install unknown apps, then confirm **Install**. No Android Studio installation is required on the phone.
 
 ## First use on Samsung Galaxy S24 / Android 16
 
