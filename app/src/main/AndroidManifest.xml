@@ -31,6 +31,26 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
         <service
+            android:name=".voice.WakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+        <service
+            android:name=".voice.JarvisVoiceInteractionService"
+            android:exported="true"
+            android:label="JARVIS"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service" />
+        </service>
+        <service
+            android:name=".voice.JarvisVoiceInteractionSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+        <service
             android:name=".voice.JarvisTileService"
             android:exported="true"
             android:icon="@drawable/ic_jarvis"

@@ -5,7 +5,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.app.role.RoleManager
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -72,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.livedata.observeAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,12 +93,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.car.app.connection.CarConnection
 import java.net.URI
 import com.jarvis.auto.data.AssistantSettings
 import com.jarvis.auto.data.AiProvider
 import com.jarvis.auto.data.ProviderConfig
 import com.jarvis.auto.provider.ProviderModel
 import com.jarvis.auto.voice.ConversationState
+import com.jarvis.auto.voice.JarvisVoiceInteractionService
+import com.jarvis.auto.voice.WakeWordService
+import com.jarvis.auto.voice.WakeWordStatus
 import java.util.Locale
 
 private val Navy = Color(0xFF050B14)
@@ -106,16 +114,22 @@ class MainActivity : ComponentActivity() {
     private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
     private var availableVoices by mutableStateOf<List<String>>(emptyList())
+    private var assistantVoiceLaunch by mutableStateOf(false)
+    private var assistantRoleHeld by mutableStateOf(false)
+    private var speechAudioFocus: AudioFocusRequest? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        assistantVoiceLaunch = intent.getBooleanExtra(JarvisVoiceInteractionService.EXTRA_START_ASSISTANT_VOICE, false)
         tts = TextToSpeech(this) { result ->
             if (result == TextToSpeech.SUCCESS) {
+                tts?.setAudioAttributes(speechAudioAttributes())
                 availableVoices = tts?.voices.orEmpty()
                     .filter { it.locale.language in setOf("en", "nb", "no") }
                     .map { it.name }
                     .sorted()
             }
+
         }
         setContent {
             val vm: MainViewModel = viewModel()
@@ -124,6 +138,16 @@ class MainActivity : ComponentActivity() {
             var keyInput by remember { mutableStateOf("") }
             var keyProviderId by remember { mutableStateOf(AiProvider.GEMINI.id) }
             var showKeyDialog by remember { mutableStateOf(false) }
+            var enableWakeWordAfterRole by remember { mutableStateOf(false) }
+            var autoCarModeOwned by remember { mutableStateOf(false) }
+            val carConnectionType by remember { CarConnection(this).type }
+                .observeAsState(initial = CarConnection.CONNECTION_TYPE_NOT_CONNECTED)
+            val wakeWordStatus by WakeWordStatus.status.collectAsState()
+            val roleManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                getSystemService(RoleManager::class.java)
+            } else {
+                null
+            }
             val permissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions(),
             ) { grants ->
@@ -133,12 +157,75 @@ class MainActivity : ComponentActivity() {
                     vm.setStatus(ConversationState.ERROR)
                 }
             }
+            val wakeWordPermissionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions(),
+            ) { grants ->
+                val notificationsAllowed = Build.VERSION.SDK_INT < 33 ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                if (grants[Manifest.permission.RECORD_AUDIO] == true && notificationsAllowed) {
+                    vm.updateSettings { it.copy(wakeWordEnabled = true) }
+                } else {
+                    vm.setStatus(ConversationState.ERROR)
+                }
+            }
+            val roleRequestLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult(),
+            ) { result ->
+                if (result.resultCode == RESULT_OK && enableWakeWordAfterRole) {
+                    enableWakeWordAfterRole = false
+                    wakeWordPermissionLauncher.launch(voicePermissions())
+                } else {
+                    enableWakeWordAfterRole = false
+                }
+            }
             val askForVoicePermissions: () -> Unit = {
-                val permissions = buildList {
-                    add(Manifest.permission.RECORD_AUDIO)
-                    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-                }.toTypedArray()
-                permissionLauncher.launch(permissions)
+                permissionLauncher.launch(voicePermissions())
+            }
+            val toggleWakeWord: () -> Unit = {
+                if (state.settings.wakeWordEnabled) {
+                    WakeWordService.stopNow(this)
+                    vm.updateSettings { it.copy(wakeWordEnabled = false) }
+                } else if (roleManager?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true &&
+                    !roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)
+                ) {
+                    enableWakeWordAfterRole = true
+                    roleRequestLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
+                } else {
+                    wakeWordPermissionLauncher.launch(voicePermissions())
+                }
+            }
+
+            LaunchedEffect(state.settings.wakeWordEnabled) {
+                if (state.settings.wakeWordEnabled) {
+                    resumeWakeWord(state.settings)
+                } else {
+                    WakeWordService.stopNow(this@MainActivity)
+                }
+            }
+            LaunchedEffect(carConnectionType, state.settings.automaticCarMode, state.settings.carMode) {
+                val connected = carConnectionType == CarConnection.CONNECTION_TYPE_PROJECTION
+                when {
+                    !state.settings.automaticCarMode -> {
+                        if (autoCarModeOwned && state.settings.carMode) {
+                            vm.updateSettings { it.copy(carMode = false) }
+                        }
+                        autoCarModeOwned = false
+                    }
+                    connected && !state.settings.carMode -> {
+                        autoCarModeOwned = true
+                        vm.updateSettings { it.copy(carMode = true) }
+                    }
+                    !connected && autoCarModeOwned -> {
+                        if (state.settings.carMode) vm.updateSettings { it.copy(carMode = false) }
+                        autoCarModeOwned = false
+                    }
+                }
+            }
+            LaunchedEffect(assistantVoiceLaunch) {
+                if (assistantVoiceLaunch) {
+                    assistantVoiceLaunch = false
+                    askForVoicePermissions()
+                }
             }
 
             LaunchedEffect(state.settings.textToSpeechVoice, availableVoices) {
@@ -153,21 +240,41 @@ class MainActivity : ComponentActivity() {
                 val last = state.transcript.lastOrNull()
                 if (last?.role == "assistant" && state.status == ConversationState.SPEAKING) {
                     val viewModel = vm
+                    WakeWordService.stopNow(this@MainActivity)
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) = Unit
                         override fun onDone(utteranceId: String?) {
-                            runOnUiThread { viewModel.setStatus(ConversationState.READY) }
+                            runOnUiThread {
+                                abandonSpeechAudioFocus()
+                                viewModel.setStatus(ConversationState.READY)
+                                if (state.settings.followUpListening) {
+                                    startVoiceCapture(viewModel, state.settings.language)
+                                } else {
+                                    resumeWakeWord(state.settings)
+                                }
+                            }
                         }
                         @Suppress("OVERRIDE_DEPRECATION")
                         override fun onError(utteranceId: String?) {
-                            runOnUiThread { viewModel.setStatus(ConversationState.READY) }
+                            runOnUiThread {
+                                abandonSpeechAudioFocus()
+                                viewModel.setStatus(ConversationState.READY)
+                                resumeWakeWord(state.settings)
+                            }
                         }
                     })
+                    if (!requestSpeechAudioFocus()) {
+                        vm.setStatus(ConversationState.READY)
+                        resumeWakeWord(state.settings)
+                        return@LaunchedEffect
+                    }
                     val speechOptions = Bundle().apply {
                         putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, state.settings.speechVolume)
                     }
                     if (tts?.speak(last.text, TextToSpeech.QUEUE_FLUSH, speechOptions, "jarvis-${System.currentTimeMillis()}") != TextToSpeech.SUCCESS) {
+                        abandonSpeechAudioFocus()
                         vm.setStatus(ConversationState.READY)
+                        resumeWakeWord(state.settings)
                     }
                 }
             }
@@ -181,6 +288,8 @@ class MainActivity : ComponentActivity() {
                         "settings" -> SettingsScreen(
                             state = state,
                             voices = availableVoices,
+                            wakeWordStatus = wakeWordStatus,
+                            assistantRoleHeld = assistantRoleHeld,
                             onBack = { screen = "assistant" },
                             onShowKeyDialog = { providerId ->
                                 keyProviderId = providerId
@@ -194,22 +303,55 @@ class MainActivity : ComponentActivity() {
                             onUpdateProvider = vm::updateProviderConfig,
                             onMoveProvider = vm::moveProvider,
                             onClearHistory = vm::clearHistory,
+                            onRequestAssistantRole = {
+                                if (roleManager?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true) {
+                                    roleRequestLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
+                                }
+                            },
+                            onToggleWakeWord = toggleWakeWord,
                             onPreviewVoice = {
+                                WakeWordService.stopNow(this)
+                                if (!requestSpeechAudioFocus()) {
+                                    resumeWakeWord(state.settings)
+                                    return@SettingsScreen
+                                }
+                                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                    override fun onStart(utteranceId: String?) = Unit
+                                    override fun onDone(utteranceId: String?) {
+                                        runOnUiThread {
+                                            abandonSpeechAudioFocus()
+                                            resumeWakeWord(state.settings)
+                                        }
+                                    }
+                                    @Suppress("OVERRIDE_DEPRECATION")
+                                    override fun onError(utteranceId: String?) {
+                                        runOnUiThread {
+                                            abandonSpeechAudioFocus()
+                                            resumeWakeWord(state.settings)
+                                        }
+                                    }
+                                })
                                 val options = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, state.settings.speechVolume) }
-                                tts?.speak("Hello. I am ${state.settings.assistantName}, ready when you are.", TextToSpeech.QUEUE_FLUSH, options, "jarvis-preview")
+                                if (tts?.speak("Hello. I am ${state.settings.assistantName}, ready when you are.", TextToSpeech.QUEUE_FLUSH, options, "jarvis-preview") != TextToSpeech.SUCCESS) {
+                                    abandonSpeechAudioFocus()
+                                    resumeWakeWord(state.settings)
+                                }
                             },
                         )
                         "diagnostics" -> DiagnosticsScreen(
                             state = state,
+                            carConnectionType = carConnectionType,
+                            wakeWordStatus = wakeWordStatus,
+                            assistantRoleHeld = assistantRoleHeld,
                             onBack = { screen = "assistant" },
                             onTestProvider = vm::testProviderConnection,
                             onCopy = {
-                                val report = buildDiagnosticsReport(state)
+                                val report = buildDiagnosticsReport(state, carConnectionType)
                                 getSystemService(ClipboardManager::class.java)
                                     .setPrimaryClip(ClipData.newPlainText("JARVIS diagnostics", report))
                             },
                             onExport = {
-                                val report = buildDiagnosticsReport(state)
+                                val report = buildDiagnosticsReport(state, carConnectionType)
                                 val share = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_SUBJECT, "JARVIS diagnostics")
@@ -224,8 +366,11 @@ class MainActivity : ComponentActivity() {
                             onStop = {
                                 recognizer?.cancel()
                                 tts?.stop()
+                                abandonSpeechAudioFocus()
                                 vm.cancelRequest()
                                 stopService(Intent(this, com.jarvis.auto.voice.VoiceSessionService::class.java))
+                                WakeWordService.stopNow(this)
+                                vm.updateSettings { it.copy(wakeWordEnabled = false) }
                                 vm.setStatus(ConversationState.READY)
                             },
                             onSend = vm::sendMessage,
@@ -275,6 +420,7 @@ class MainActivity : ComponentActivity() {
             vm.setStatus(ConversationState.ERROR)
             return
         }
+        WakeWordService.stopNow(this)
         val serviceIntent = Intent(this, com.jarvis.auto.voice.VoiceSessionService::class.java)
         try {
             startForegroundService(serviceIntent)
@@ -314,18 +460,83 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun speechAudioAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    AudioAttributes.USAGE_ASSISTANT
+                } else {
+                    AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+                },
+            )
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
+    private fun requestSpeechAudioFocus(): Boolean {
+        abandonSpeechAudioFocus()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(speechAudioAttributes())
+            .setOnAudioFocusChangeListener { }
+            .setWillPauseWhenDucked(false)
+            .build()
+        if (getSystemService(AudioManager::class.java).requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            return false
+        }
+        speechAudioFocus = request
+        return true
+    }
+
+    private fun abandonSpeechAudioFocus() {
+        speechAudioFocus?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
+        speechAudioFocus = null
+    }
+
+    private fun resumeWakeWord(settings: AssistantSettings) {
+        if (!settings.wakeWordEnabled) return
+        try {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, WakeWordService::class.java)
+                    .setAction(WakeWordService.ACTION_START)
+                    .putExtra(WakeWordService.EXTRA_LANGUAGE, settings.language),
+            )
+        } catch (_: SecurityException) {
+            WakeWordStatus.update("Unavailable: Android denied microphone foreground service")
+        } catch (_: IllegalStateException) {
+            WakeWordStatus.update("Unavailable: Android blocked a background microphone service start")
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        assistantVoiceLaunch = intent.getBooleanExtra(JarvisVoiceInteractionService.EXTRA_START_ASSISTANT_VOICE, false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        assistantRoleHeld = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_ASSISTANT)
+    }
+
     override fun onDestroy() {
         recognizer?.destroy()
         tts?.stop()
         tts?.shutdown()
+        abandonSpeechAudioFocus()
         super.onDestroy()
     }
 
-    private fun buildDiagnosticsReport(state: JarvisUiState): String = listOf(
+    private fun buildDiagnosticsReport(state: JarvisUiState, carConnectionType: Int): String = listOf(
         "JARVIS sanitized diagnostics",
         "Android: API ${Build.VERSION.SDK_INT} · ${Build.VERSION.RELEASE}",
         "Application: ${packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"}",
         "Microphone permission: ${if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) "granted" else "not granted"}",
+        "Assistant role: ${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_ASSISTANT)) "active" else "not active"}",
+        "Wake-word setting: ${if (state.settings.wakeWordEnabled) WakeWordStatus.status.value else "off"}",
+        "Android Auto connection: ${carConnectionLabel(carConnectionType)}",
+        "Follow-up listening: ${state.settings.followUpListening}",
+        "Automatic Car Mode: ${state.settings.automaticCarMode}",
         "Preferred model: ${state.settings.model.ifBlank { "none" }}",
         "Active provider: ${state.activeProviderId?.let(AiProvider::fromId)?.label ?: "none"}",
         "Active model: ${state.activeModel ?: "none"}",
@@ -344,7 +555,9 @@ class MainActivity : ComponentActivity() {
         "Sanitized error: ${state.sanitizedErrorResponse ?: "none"}",
         "Last status: ${state.lastRequestStatus}",
         "Voice engine: Android SpeechRecognizer + Android TextToSpeech",
-        "Android Auto: no projection category declared",
+        "Bluetooth audio output: ${bluetoothCarConnectionLabel(getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter(::isBluetoothAudioDevice))}",
+        "Spoken audio: assistant audio focus with transient media ducking; focus is abandoned after speech to permit playback restoration",
+        "Steering-wheel assistant button: no public Samsung app API; system behavior requires device/vehicle testing",
     ).joinToString("\n")
 }
 
@@ -573,6 +786,8 @@ private fun AiCore(status: ConversationState, onListen: () -> Unit, carMode: Boo
 private fun SettingsScreen(
     state: JarvisUiState,
     voices: List<String>,
+    wakeWordStatus: String,
+    assistantRoleHeld: Boolean,
     onBack: () -> Unit,
     onShowKeyDialog: (String) -> Unit,
     onDeleteKey: (String) -> Unit,
@@ -582,6 +797,8 @@ private fun SettingsScreen(
     onUpdateProvider: (String, (ProviderConfig) -> ProviderConfig) -> Unit,
     onMoveProvider: (String, Int) -> Unit,
     onClearHistory: () -> Unit,
+    onRequestAssistantRole: () -> Unit,
+    onToggleWakeWord: () -> Unit,
     onPreviewVoice: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().background(Navy).padding(horizontal = 18.dp)) {
@@ -598,6 +815,40 @@ private fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 12.dp),
         ) {
+            item {
+                SettingsCard("SYSTEM ASSISTANT · ANDROID") {
+                    Text(
+                        "Set JARVIS as Android's default assistant to use system assistant gestures and buttons exposed by this device.",
+                        color = Muted,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedButton(onClick = onRequestAssistantRole) {
+                        Text(if (assistantRoleHeld) "JARVIS IS DEFAULT ASSISTANT" else "CHOOSE JARVIS AS DEFAULT")
+                    }
+                    ToggleRow("Hey JARVIS · on-device listening", state.settings.wakeWordEnabled, onToggleWakeWord)
+                    Text(
+                        "$wakeWordStatus. Uses the installed on-device speech recognizer; it is not a dedicated low-power hotword model. Availability and battery use depend on the device.",
+                        color = Muted,
+                        fontSize = 11.sp,
+                    )
+                    ToggleRow("Listen for a follow-up after each reply", state.settings.followUpListening) {
+                        onUpdate { it.copy(followUpListening = !it.followUpListening) }
+                    }
+                    Text(
+                        "JARVIS waits until its spoken reply finishes before reopening the microphone.",
+                        color = Muted,
+                        fontSize = 11.sp,
+                    )
+                    ToggleRow("Automatic Car Mode on Android Auto connection", state.settings.automaticCarMode) {
+                        onUpdate { it.copy(automaticCarMode = !it.automaticCarMode) }
+                    }
+                    Text(
+                        "Android Auto connection detection does not make the JARVIS phone interface appear on the car display.",
+                        color = Muted,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
             item {
                 SettingsCard("AI PROVIDERS · PRIORITY FAILOVER") {
                     ToggleRow("Automatic Provider Failover", state.settings.automaticModelFallback) {
@@ -898,6 +1149,9 @@ private fun InstructionsEditor(value: String, onChange: (String) -> Unit) {
 @Composable
 private fun DiagnosticsScreen(
     state: JarvisUiState,
+    carConnectionType: Int,
+    wakeWordStatus: String,
+    assistantRoleHeld: Boolean,
     onBack: () -> Unit,
     onTestProvider: (String) -> Unit,
     onCopy: () -> Unit,
@@ -907,12 +1161,15 @@ private fun DiagnosticsScreen(
     val micAllowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     val audioManager = context.getSystemService(AudioManager::class.java)
     val inputDevices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).map(::deviceLabel)
-    val outputDevices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map(::deviceLabel)
+    val outputDeviceInfos = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    val outputDevices = outputDeviceInfos.map(::deviceLabel)
+    val bluetoothOutputs = outputDeviceInfos.filter(::isBluetoothAudioDevice)
     val activeRoute = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         audioManager.communicationDevice?.let(::deviceLabel) ?: "System-selected media route"
     } else {
         "System-selected route (API < 31)"
     }
+    val versionName = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
     Column(Modifier.fillMaxSize().background(Navy).padding(horizontal = 20.dp)) {
         TextButton(onClick = onBack) { Text("←  BACK", color = Cyan) }
         Text(
@@ -925,14 +1182,19 @@ private fun DiagnosticsScreen(
         )
         val diagnostics = listOf(
             "Android" to "API ${Build.VERSION.SDK_INT} · ${Build.VERSION.RELEASE}",
-            "App version" to "0.1.0 (debug build)",
+            "App version" to "$versionName${if (BuildConfig.DEBUG) " (debug)" else ""}",
             "Microphone permission" to if (micAllowed) "Granted" else "Not granted",
             "Available audio inputs" to inputDevices.ifEmpty { listOf("No input devices reported") }.joinToString(", "),
             "Available audio outputs" to outputDevices.ifEmpty { listOf("No output devices reported") }.joinToString(", "),
             "Active communication route" to activeRoute,
-            "Bluetooth / car microphone" to if (inputDevices.any { "bluetooth" in it.lowercase() }) "Bluetooth input device is visible; actual speech route is system-controlled" else "No Bluetooth input reported; phone microphone fallback is available",
-            "Foreground voice session" to "Service declared; active only during an in-app voice capture",
-            "Assistant role" to "Not requested",
+            "Bluetooth / car microphone" to if (inputDevices.any { "bluetooth" in it.lowercase() }) "Bluetooth input device is visible; actual speech route is system-controlled" else "No Bluetooth input reported; Android selects the available microphone",
+            "Bluetooth car audio" to bluetoothCarConnectionLabel(bluetoothOutputs),
+            "Android Auto connection" to carConnectionLabel(carConnectionType),
+            "Assistant role" to if (assistantRoleHeld) "JARVIS is the selected default assistant" else "JARVIS is not the selected default assistant",
+            "On-device wake word" to if (state.settings.wakeWordEnabled) wakeWordStatus else "Off",
+            "Follow-up listening" to if (state.settings.followUpListening) "Enabled; begins after TTS completes" else "Disabled",
+            "Automatic Car Mode" to if (state.settings.automaticCarMode) "Enabled for Android Auto projection connections" else "Disabled",
+            "Foreground voice session" to "Microphone foreground service runs only after a user action; Android may restrict background starts",
             "Provider connection" to state.lastRequestStatus,
             "Primary provider" to (state.settings.providers.firstOrNull { it.enabled }?.providerId?.let(AiProvider::fromId)?.label ?: "None enabled"),
             "Active provider" to (state.activeProviderId?.let(AiProvider::fromId)?.label ?: "None selected"),
@@ -948,7 +1210,9 @@ private fun DiagnosticsScreen(
             "Timeout configuration" to "Connect ${com.jarvis.auto.gemini.GeminiApi.CONNECT_TIMEOUT_SECONDS}s · read ${com.jarvis.auto.gemini.GeminiApi.READ_TIMEOUT_SECONDS}s · no shorter outer timeout",
             "Sanitized error response" to (state.sanitizedErrorResponse ?: "None"),
             "Voice engine" to "Android SpeechRecognizer + Android TextToSpeech (Gemini Live inactive)",
-            "Android Auto" to "No projection app category declared; standalone car mode is available",
+            "Android Auto" to "Connection is detected with AndroidX CarConnection. JARVIS does not declare an Android Auto projection category.",
+            "Audio focus" to "TTS requests transient focus with ducking; releasing focus allows media playback to restore.",
+            "Steering-wheel button" to "No public Samsung app API is available; compatibility depends on device/vehicle configuration.",
         )
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 12.dp, bottom = 8.dp),
@@ -1016,6 +1280,39 @@ private fun deviceLabel(device: AudioDeviceInfo): String {
         else -> "Audio device ${device.type}"
     }
     return "$type (${device.productName})"
+}
+
+private fun voicePermissions(): Array<String> = buildList {
+    add(Manifest.permission.RECORD_AUDIO)
+    if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+}.toTypedArray()
+
+private fun isBluetoothAudioDevice(device: AudioDeviceInfo): Boolean =
+    device.type in setOf(
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+    ) || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        device.type in setOf(AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER)
+
+private fun bluetoothCarConnectionLabel(devices: List<AudioDeviceInfo>): String {
+    if (devices.isEmpty()) return "No Bluetooth audio device reported"
+    val names = devices.joinToString { it.productName }
+    val likelyVehicle = devices.any { device ->
+        device.productName.toString().contains(
+            Regex("car|vehicle|auto|hands.?free|head.?unit|car.?kit", RegexOption.IGNORE_CASE),
+        )
+    }
+    return if (likelyVehicle) {
+        "Likely car/head-unit audio: $names; Android controls routing"
+    } else {
+        "Bluetooth audio connected (vehicle identity unknown): $names"
+    }
+}
+
+private fun carConnectionLabel(type: Int): String = when (type) {
+    CarConnection.CONNECTION_TYPE_PROJECTION -> "Android Auto projection connected"
+    CarConnection.CONNECTION_TYPE_NATIVE -> "Android Automotive OS connected"
+    else -> "Not connected"
 }
 
 private fun sanitizedEndpoint(value: String): String = runCatching {

@@ -38,6 +38,9 @@ class SettingsRepository(private val context: Context) {
             providers = decodeProviders(prefs[PROVIDERS]),
             addressAsSir = prefs[ADDRESS_AS_SIR] ?: false,
             carMode = prefs[CAR_MODE] ?: false,
+            wakeWordEnabled = prefs[WAKE_WORD_ENABLED] ?: false,
+            followUpListening = prefs[FOLLOW_UP_LISTENING] ?: false,
+            automaticCarMode = prefs[AUTOMATIC_CAR_MODE] ?: false,
         )
     }
 
@@ -65,6 +68,9 @@ class SettingsRepository(private val context: Context) {
                 providers = decodeProviders(prefs[PROVIDERS]),
                 addressAsSir = prefs[ADDRESS_AS_SIR] ?: false,
                 carMode = prefs[CAR_MODE] ?: false,
+                wakeWordEnabled = prefs[WAKE_WORD_ENABLED] ?: false,
+                followUpListening = prefs[FOLLOW_UP_LISTENING] ?: false,
+                automaticCarMode = prefs[AUTOMATIC_CAR_MODE] ?: false,
             )
             val next = transform(current)
             prefs[NAME] = next.assistantName
@@ -99,6 +105,9 @@ class SettingsRepository(private val context: Context) {
             }.toString()
             prefs[ADDRESS_AS_SIR] = next.addressAsSir
             prefs[CAR_MODE] = next.carMode
+            prefs[WAKE_WORD_ENABLED] = next.wakeWordEnabled
+            prefs[FOLLOW_UP_LISTENING] = next.followUpListening
+            prefs[AUTOMATIC_CAR_MODE] = next.automaticCarMode
         }
     }
 
@@ -174,6 +183,9 @@ class SettingsRepository(private val context: Context) {
         val PROVIDERS = stringPreferencesKey("providers")
         val ADDRESS_AS_SIR = booleanPreferencesKey("address_as_sir")
         val CAR_MODE = booleanPreferencesKey("car_mode")
+        val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val FOLLOW_UP_LISTENING = booleanPreferencesKey("follow_up_listening")
+        val AUTOMATIC_CAR_MODE = booleanPreferencesKey("automatic_car_mode")
         val CONVERSATION = stringPreferencesKey("conversation_history")
     }
 }

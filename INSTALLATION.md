@@ -25,14 +25,22 @@ Tap the APK to install it. If prompted, allow My Files or the browser to install
 4. Free Only is enabled by default for the added providers. It accepts only catalog entries with verified zero input/output pricing or a `:free` model identifier; missing price metadata is treated as paid. Groq currently prices `openai/gpt-oss-120b`, so disable Free Only for Groq to select it. Provider availability, prices and quotas can change.
 5. Tap the circular **Talk** button, speak, and wait for the response. Text entry is available as a fallback. Speech input remains Android `SpeechRecognizer`; replies stream from the selected provider and are read by Android TextToSpeech.
 6. In Settings, choose an installed English or Norwegian system voice, language, speaking speed, pitch, and personality. Gemini Live voice names are not available in this version.
+7. Open **Settings → System Assistant → Android** and choose JARVIS as the default assistant if you want to invoke it using system assistant gestures/buttons that Samsung exposes. Android presents a user approval prompt.
+8. Optional: enable **Hey JARVIS** for on-device speech recognition, or **follow-up listening** to reopen the mic after a spoken reply. Wake-word mode requires Android 12+ and an installed on-device speech model, shows an ongoing microphone notification, uses more battery than a dedicated hardware hotword engine, and may be limited with the screen off. Gemini Live voice names are not available in this version.
 
-## Wireless Android Auto and audio checks
+## Android Auto and phone car mode
 
-JARVIS is a phone app with a phone-based car mode; it is not currently an Android Auto projection app. With the phone connected wirelessly, test voice input in the phone app while parked, then check whether the system-selected speech recognition microphone and TTS output use the car route. Android may route capture through the phone instead of the head unit. Check **Diagnostics** and the phone's Bluetooth/audio settings. No car microphone, echo cancellation, steering-wheel button, or music ducking behavior is promised by this release.
+JARVIS is a general-purpose AI assistant, not an Android Auto-supported app category. It is expected not to appear in Android Auto's Customize Launcher list; developer mode and Unknown Sources do not change category eligibility. JARVIS intentionally does not declare media, messaging, navigation, or another unrelated category. See [ANDROID_AUTO.md](ANDROID_AUTO.md) for the official category/API findings and verification status.
+
+For the supported phone-based alternative, open JARVIS and enable **CAR MODE** for the large **TALK** and **STOP JARVIS** controls. This uses the existing Android speech recognition and text-to-speech services, the selected AI provider, personality, and securely stored provider key. Set it up before driving; this is not projected onto the car display.
+
+AndroidX CarConnection reports Android Auto projection status and optional **Automatic Car Mode** switches the phone UI when the projection connects. This does not make JARVIS appear on the car display. Spoken answers request transient audio focus with ducking and release focus after playback; actual speaker/microphone routing remains system- and vehicle-controlled. Diagnostics show available Bluetooth devices and current route, not proof of the head unit's microphone.
+
+Samsung assistant gestures/buttons and steering-wheel controls vary by One UI and vehicle. JARVIS uses Android's public assistant role/session APIs but cannot bind a particular steering-wheel button or guarantee every Samsung gesture. Test invocation, wake listening, Bluetooth routing, and media ducking on the S24 FE while parked.
 
 ## Android Auto developer testing and third-party installers
 
-Android Auto developer mode can be enabled by opening Android Auto settings, tapping its version field repeatedly, confirming developer mode, then using the developer menu. This enables development/testing features; it does not make an unsupported app category valid. The Android Auto Desktop Head Unit (DHU) is an official host simulation for apps that implement an eligible car-app category.
+Android Auto developer mode can be enabled by opening Android Auto settings, tapping its version field repeatedly, confirming developer mode, then using the developer menu. This enables development/testing features; it does not make an unsupported app category valid. The Android Auto Desktop Head Unit (DHU) is an official host simulation for apps that implement an eligible car-app category; it cannot project JARVIS's ordinary phone UI.
 
 KingInstaller and AAAD are third-party tools and are not official Android Auto compatibility mechanisms. JARVIS does not declare a false media, messaging, navigation, or other category to appear in the car launcher. These installers cannot grant privileged microphone access or guarantee projection, and using them may violate service terms or expose the device to risk. See [ANDROID_AUTO.md](ANDROID_AUTO.md).
 
@@ -47,4 +55,5 @@ Download and install the new APK over the existing app. GitHub Actions debug APK
 - **No speech recognition:** Check microphone permission, network, and whether an Android speech recognition service is installed/enabled. Type a message to test the selected provider separately.
 - **No spoken answer:** Check the selected TextToSpeech engine, installed language voice data, media volume, and Bluetooth route.
 - **Android Auto uses the wrong microphone/output:** Android controls wireless projection routing. Disconnect/reconnect Bluetooth and Android Auto, verify the active route in system settings, and retry while parked. JARVIS cannot force access to a head-unit microphone.
-- **Samsung background restrictions:** Keep JARVIS unrestricted in **Settings → Apps → JARVIS → Battery** if you need an active session to continue while switching apps. Do not disable Android microphone privacy controls.
+- **Wake word unavailable:** Confirm Android 12 or later, microphone permission, and an installed on-device speech recognition model. JARVIS reports the recognizer status in Diagnostics; Android may restrict microphone access while the screen is off or after process/service termination.
+- **Samsung background restrictions:** Keep JARVIS unrestricted in **Settings → Apps → JARVIS → Battery** if you need an active session to continue while switching apps. Do not disable Android microphone privacy controls. Wake listening does not auto-start after reboot.

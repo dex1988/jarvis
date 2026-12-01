@@ -22,6 +22,9 @@ data class AssistantSettings(
     val providers: List<ProviderConfig> = ProviderConfig.defaults(),
     val addressAsSir: Boolean = false,
     val carMode: Boolean = false,
+    val wakeWordEnabled: Boolean = false,
+    val followUpListening: Boolean = false,
+    val automaticCarMode: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_INSTRUCTIONS =

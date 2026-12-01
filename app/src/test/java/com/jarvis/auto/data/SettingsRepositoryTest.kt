@@ -24,13 +24,26 @@ class SettingsRepositoryTest {
         assertTrue(defaultProviders.first().freeOnly)
         assertTrue(defaultProviders.first().enabled)
         assertFalse(defaultProviders[1].freeOnly)
-        repository.update { it.copy(humor = 72f, language = "nb-NO", model = "gemini-3.8-flash", saveHistory = true) }
+        repository.update {
+            it.copy(
+                humor = 72f,
+                language = "nb-NO",
+                model = "gemini-3.8-flash",
+                saveHistory = true,
+                wakeWordEnabled = true,
+                followUpListening = true,
+                automaticCarMode = true,
+            )
+        }
         repository.saveConversation(listOf("user" to "Hello", "model" to "Hei"))
 
         assertEquals(72f, repository.settings.first().humor)
         assertEquals("nb-NO", repository.settings.first().language)
         assertEquals("gemini-3.8-flash", repository.settings.first().model)
         assertTrue(repository.settings.first().automaticModelFallback)
+        assertTrue(repository.settings.first().wakeWordEnabled)
+        assertTrue(repository.settings.first().followUpListening)
+        assertTrue(repository.settings.first().automaticCarMode)
         assertEquals(listOf("user" to "Hello", "model" to "Hei"), repository.loadConversation())
 
         repository.update { it.copy(automaticModelFallback = false) }
