@@ -185,7 +185,8 @@ class MainActivity : ComponentActivity() {
                 if (state.settings.wakeWordEnabled) {
                     WakeWordService.stopNow(this)
                     vm.updateSettings { it.copy(wakeWordEnabled = false) }
-                } else if (roleManager?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true &&
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    roleManager?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true &&
                     !roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)
                 ) {
                     enableWakeWordAfterRole = true
@@ -304,7 +305,9 @@ class MainActivity : ComponentActivity() {
                             onMoveProvider = vm::moveProvider,
                             onClearHistory = vm::clearHistory,
                             onRequestAssistantRole = {
-                                if (roleManager?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    roleManager?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true
+                                ) {
                                     roleRequestLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT))
                                 }
                             },
